@@ -6,13 +6,13 @@
 #include "i2s_rx.pio.h"
 
 #define SAMPLE_RATE   48000
-#define PIN_SCK       1       // GP1=SCK, GP2=WS (side-set)
-#define PIN_SD        3       // GP3=SD
+#define PIN_SCK       2       // GP2=SCK, GP3=WS (side-set)
+#define PIN_SD        4       // GP4=SD (both mics share, L/R pin selects channel)
 
-// DMA가 채울 32-bit I2S 버퍼 (256 샘플 = 5.3ms @ 48kHz)
+// Stereo DMA buffer: 256 Left + 256 Right words (interleaved by PIO: L0,R0,L1,R1,...)
 #define BUF_SAMPLES   256
-static uint32_t i2s_buf[BUF_SAMPLES];
-static int16_t  pcm_buf[BUF_SAMPLES];
+static uint32_t i2s_buf[BUF_SAMPLES * 2];
+static int16_t  pcm_buf[BUF_SAMPLES * 2];   // interleaved int16: [L0,R0,L1,R1,...]
 static int dma_chan;
 
 static void dma_start(void) {
@@ -24,7 +24,7 @@ static void dma_start(void) {
     dma_channel_configure(dma_chan, &c,
         i2s_buf,
         &pio0->rxf[0],
-        BUF_SAMPLES,
+        BUF_SAMPLES * 2,   // 256 Left + 256 Right words
         true);
 }
 
@@ -49,17 +49,22 @@ int main(void) {
     while (1) {
         tud_task();
 
-        // DMA 완료 시 PCM 변환 후 bulk 전송
         if (!dma_channel_is_busy(dma_chan)) {
-            // INMP441: 표준 I2S, 24-bit 2's complement, 1-bit delay
-            // bit31 = I2S delay dummy (항상 0)
-            // bits[30:7] = 24-bit audio (sign bit at bit30)
-            // >> 15: bits[30:15]를 int16 sign bit로 맞춤
-            for (int i = 0; i < BUF_SAMPLES; i++)
-                pcm_buf[i] = (int16_t)(i2s_buf[i] >> 15);
+            // INMP441 I2S 32-bit word format:
+            //   bit31        = delay bit (always 0)
+            //   bits[30:7]   = 24-bit audio, MSB first
+            //   bits[6:0]    = 0 (padding)
+            //   >> 15: maps bits[30:15] into int16
+            //
+            // i2s_buf layout (PIO FIFO push order): L0, R0, L1, R1, ...
+            for (int i = 0; i < BUF_SAMPLES; i++) {
+                pcm_buf[2 * i]     = (int16_t)(i2s_buf[2 * i]     >> 15);  // Left  (Mic A)
+                pcm_buf[2 * i + 1] = (int16_t)(i2s_buf[2 * i + 1] >> 15);  // Right (Mic B)
+            }
 
             if (tud_vendor_mounted()) {
-                tud_vendor_write((uint8_t *)pcm_buf, BUF_SAMPLES * 2);
+                // Send 256 stereo pairs = 1024 bytes
+                tud_vendor_write((uint8_t *)pcm_buf, BUF_SAMPLES * 2 * sizeof(int16_t));
                 tud_vendor_write_flush();
             }
 

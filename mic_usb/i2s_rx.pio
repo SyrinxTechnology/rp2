@@ -1,51 +1,61 @@
 ;
-; I2S Master Receive — RP2040 PIO
+; I2S Master Receive (Stereo) — RP2040 PIO
 ;
 ; Pins:
-;   side-set pin 0 → SCK  (GP1, Bit Clock, output)
-;   side-set pin 1 → WS   (GP2, Word Select, output)
-;   IN       pin 0 → SD   (GP3, Serial Data, input)
+;   side-set pin 0 → SCK  (GP2, Bit Clock, output)
+;   side-set pin 1 → WS   (GP3, Word Select, output)
+;   IN       pin 0 → SD   (GP4, Serial Data, input)
 ;
-; LR pin of the microphone must be tied to GND (selects left channel).
+; Two INMP441 microphones share SCK, WS, and SD:
+;   Mic A: L/R = GND → drives SD during WS=0 (Left  channel)
+;   Mic B: L/R = VCC → drives SD during WS=1 (Right channel)
 ;
 ; Protocol:
-;   WS=0 → left channel  (captured)
-;   WS=1 → right channel (discarded)
+;   WS=0 → left  channel (captured → autopush)
+;   WS=1 → right channel (captured → autopush)
+;   FIFO push order per frame: L_word, R_word  (interleaved)
 ;   WS transitions on SCK falling edge (I2S compliant)
 ;   Data sampled on SCK rising edge, MSB first
 ;
+; Frame layout (32 bits per channel):
+;   bit 31        = I2S delay bit (always 0, discarded by host)
+;   bits [30:7]   = 24-bit audio, MSB first
+;   bits [6:0]    = 0 (INMP441 padding)
+;   Host extracts int16 via: (int32_t)word >> 15
+;
 ; Frame length: 131 PIO instructions
-;   → set PIO clock = SAMPLE_RATE × 131
-;   e.g. 16 kHz: 16000 × 131 = 2 096 000 Hz → divider ≈ 59.6 at 125 MHz
+;   Left : 1(set) + 64(loop×2) = 65
+;   Right: 1(nop) + 1(set) + 64(loop×2) = 66
+;   Total = 131  →  PIO clock = SAMPLE_RATE × 131
 ;
 ; SHIFTCTRL: shift LEFT, autopush at 32 bits
-;   Bit 31 of the pushed word = first received bit (MSB of I2S frame)
 
 .program i2s_rx
 .side_set 2
 
 .wrap_target
     ; ── Left channel (WS=0, 32 bits captured) ────────────────────────────────
-    set x, 31            side 0b00   ; SCK=0, WS=0  ← WS transitions here (I2S compliant)
+    set x, 31            side 0b00   ; SCK=0, WS=0  ← WS transitions here
 left_loop:
     in  pins, 1          side 0b01   ; SCK=1, WS=0  ← sample SD on rising edge
-    jmp x-- left_loop    side 0b00   ; SCK=0, loop  (32 iterations: x = 31 … 0)
-    ; autopush fires automatically after the 32nd shift
+    jmp x-- left_loop    side 0b00   ; SCK=0        ← loop (autopush after 32nd shift)
 
-    ; ── Right channel (WS=1, 32 bits discarded) ──────────────────────────────
-    nop                  side 0b10   ; SCK=0, WS=1  ← WS transitions here (I2S compliant)
-    set x, 31            side 0b11   ; SCK=1, WS=1, x=31
+    ; ── Right channel (WS=1, 32 bits captured) ───────────────────────────────
+    ; Mirror of Left: SCK phase identical (SCK=0 before loop, rising edge inside loop)
+    nop                  side 0b10   ; SCK=0, WS=1  ← WS transitions here
+    set x, 31            side 0b10   ; SCK=0, WS=1  ← (was 0b11; keep SCK=0 to match Left)
 right_loop:
-    nop                  side 0b10   ; SCK=0, WS=1
-    jmp x-- right_loop   side 0b11   ; SCK=1, loop  (32 iterations: x = 31 … 0)
+    in  pins, 1          side 0b11   ; SCK=1, WS=1  ← sample SD on rising edge
+    jmp x-- right_loop   side 0b10   ; SCK=0, WS=1  ← loop (autopush after 32nd shift)
 .wrap
 
 % c-sdk {
 #include "hardware/clocks.h"
 
 // Instructions per audio frame (verified by inspection):
-//   1  (set left)  + 64 (left loop × 2)  + 1 (nop right WS)
-// + 1  (set right) + 64 (right loop × 2) = 131
+//   Left : 1(set) + 32×2(loop)  = 65
+//   Right: 1(nop) + 1(set) + 32×2(loop) = 66
+//   Total = 131
 #define I2S_RX_INSTRUCTIONS_PER_FRAME 131u
 
 static inline void i2s_rx_program_init(PIO pio, uint sm, uint offset,
@@ -54,14 +64,13 @@ static inline void i2s_rx_program_init(PIO pio, uint sm, uint offset,
 {
     pio_sm_config c = i2s_rx_program_get_default_config(offset);
 
-    // Side-set: SCK = pin_sck (GP1), WS = pin_sck+1 (GP2)
+    // Side-set: SCK = pin_sck (GP2), WS = pin_sck+1 (GP3)
     sm_config_set_sideset_pins(&c, pin_sck);
 
-    // IN: SD = pin_sd (GP3)
+    // IN: SD = pin_sd (GP4)
     sm_config_set_in_pins(&c, pin_sd);
 
     // Left-shift, autopush at 32 bits
-    // shift_direction = false (left), autopush = true, threshold = 32
     sm_config_set_in_shift(&c, false, true, 32);
 
     // Join TX→RX FIFO for a deeper receive buffer
@@ -73,9 +82,9 @@ static inline void i2s_rx_program_init(PIO pio, uint sm, uint offset,
     sm_config_set_clkdiv(&c, div);
 
     // Claim and init GPIO
-    pio_gpio_init(pio, pin_sck);       // SCK
-    pio_gpio_init(pio, pin_sck + 1);   // WS
-    pio_gpio_init(pio, pin_sd);        // SD
+    pio_gpio_init(pio, pin_sck);       // SCK (GP2)
+    pio_gpio_init(pio, pin_sck + 1);   // WS  (GP3)
+    pio_gpio_init(pio, pin_sd);        // SD  (GP4)
 
     // SCK + WS = outputs; SD = input
     pio_sm_set_consecutive_pindirs(pio, sm, pin_sck, 2, true);
