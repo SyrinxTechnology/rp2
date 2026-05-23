@@ -1,0 +1,15 @@
+# Build outputs
+mic_usb/build/
+blink/build/
+picotool/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Binary outputs (keep .uf2 for reference if needed, but typically not committed)
+*.elf
+*.bin
+*.map
+*.dis
