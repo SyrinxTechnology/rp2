@@ -5,12 +5,12 @@
 #include "hardware/clocks.h"
 #include "i2s_rx.pio.h"
 
-#define SAMPLE_RATE   16000
+#define SAMPLE_RATE   48000
 #define PIN_SCK       1       // GP1=SCK, GP2=WS (side-set)
 #define PIN_SD        3       // GP3=SD
 
-// DMA가 채울 32-bit I2S 버퍼 (64 샘플 = 4ms)
-#define BUF_SAMPLES   64
+// DMA가 채울 32-bit I2S 버퍼 (256 샘플 = 5.3ms @ 48kHz)
+#define BUF_SAMPLES   256
 static uint32_t i2s_buf[BUF_SAMPLES];
 static int16_t  pcm_buf[BUF_SAMPLES];
 static int dma_chan;

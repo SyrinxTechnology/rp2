@@ -8,11 +8,11 @@ from PyQt5.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget, QLa
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QPainter, QColor, QPen, QFont, QLinearGradient, QBrush
 
-SAMPLE_RATE = 16000
-FFT_SIZE    = 1024       # 64ms 윈도우
+SAMPLE_RATE = 48000
+FFT_SIZE    = 2048       # ~43ms 윈도우, 주파수 해상도 23 Hz/bin
 OVERLAP     = FFT_SIZE // 2
-BUF_SAMPLES = 64         # 펌웨어 버퍼 크기 (int16)
-USB_READ    = BUF_SAMPLES * 2  # 바이트
+BUF_SAMPLES = 256        # 펌웨어 버퍼 크기 (int16)
+USB_READ    = BUF_SAMPLES * 2  # 512 바이트
 
 # USB 연결
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
@@ -115,7 +115,7 @@ class SpectrumWidget(QWidget):
 
         # X 눈금 (주파수)
         p.setPen(QPen(QColor(160, 160, 180), 1))
-        for freq in [100, 200, 500, 1000, 2000, 4000, 8000]:
+        for freq in [100, 200, 500, 1000, 2000, 4000, 8000, 12000, 16000, 20000]:
             if freq >= SAMPLE_RATE // 2:
                 break
             x = mx + int(freq / (SAMPLE_RATE / 2) * pw)
@@ -165,20 +165,140 @@ class SpectrumWidget(QWidget):
         p.drawText(mx + 10, my + 36, f"Nyquist: {SAMPLE_RATE//2} Hz   FFT: {FFT_SIZE} pts")
 
 
+# 파형 트리거 캡처 크기: 50ms
+WAVE_DISP  = int(SAMPLE_RATE * 0.05)   # 표시 샘플 수 (50ms)
+# 링버퍼는 트리거 탐색용으로 표시 크기의 4배 유지
+WAVE_BUF   = WAVE_DISP * 4
+
+
+WAVE_HOLDOFF = int(SAMPLE_RATE * 0.20)   # 포착 후 200ms 동안 재트리거 금지
+
+
+class WaveformWidget(QWidget):
+    """오실로스코프 스타일: 상승 영점교차 트리거 + holdoff"""
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(900, 160)
+        self.ring     = np.zeros(WAVE_BUF, dtype=np.float32)
+        self.snapshot = np.zeros(WAVE_DISP, dtype=np.float32)
+        self._holdoff = 0          # holdoff 남은 샘플 수
+
+        self.bg     = QColor(18, 18, 28)
+        self.grid_c = QColor(50, 50, 70)
+        self.wave_c = QColor(0, 220, 180)
+        self.zero_c = QColor(80, 80, 100)
+        self.trig_c = QColor(255, 200, 0)
+
+    def push_samples(self, samples: np.ndarray):
+        n = len(samples)
+        if n == 0:
+            return
+        self.ring = np.roll(self.ring, -n)
+        self.ring[-n:] = samples
+
+        # holdoff 카운트다운
+        self._holdoff -= n
+        if self._holdoff > 0:
+            return  # 아직 대기 중
+
+        # 상승 영점교차 트리거 탐색
+        search = self.ring[-(WAVE_DISP * 2):-WAVE_DISP]
+        threshold = max(float(np.std(self.ring)) * 0.15, 30.0)
+        trig_idx = None
+        for i in range(1, len(search)):
+            if search[i - 1] < -threshold and search[i] >= -threshold:
+                trig_idx = i
+                break
+
+        if trig_idx is not None:
+            start = len(self.ring) - (WAVE_DISP * 2) + trig_idx
+            end   = start + WAVE_DISP
+            if end <= len(self.ring):
+                self.snapshot = self.ring[start:end].copy()
+                self._holdoff = WAVE_HOLDOFF   # 포착 성공 → holdoff 시작
+        else:
+            # 트리거 미검출: 강제 갱신하고 짧은 holdoff
+            self.snapshot = self.ring[-WAVE_DISP:].copy()
+            self._holdoff = WAVE_HOLDOFF
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, self.bg)
+
+        mx, my, mb = 60, 10, 24
+        pw = w - mx - 10
+        ph = h - my - mb
+        amp_max = 32768.0
+        disp_ms = WAVE_DISP * 1000 // SAMPLE_RATE
+
+        # Y 눈금
+        p.setFont(QFont("Monospace", 8))
+        for val, label in [(32768, "+32k"), (16384, "+16k"), (0, "   0"),
+                           (-16384, "-16k"), (-32768, "-32k")]:
+            y = my + int((1.0 - (val + amp_max) / (2 * amp_max)) * ph)
+            p.setPen(QPen(self.zero_c if val == 0 else self.grid_c, 1))
+            p.drawLine(mx, y, mx + pw, y)
+            p.setPen(QPen(QColor(160, 160, 180), 1))
+            p.drawText(2, y + 4, label)
+
+        # X 눈금 (시간)
+        for i in range(5):
+            ms = i * disp_ms // 4
+            x  = mx + int(i / 4 * pw)
+            p.setPen(QPen(self.grid_c, 1))
+            p.drawLine(x, my, x, my + ph)
+            p.setPen(QPen(QColor(160, 160, 180), 1))
+            p.drawText(x - 8, h - 4, f"{ms}ms")
+
+        # 트리거 레벨 표시 (영점 = 중앙)
+        ytrig = my + ph // 2
+        p.setPen(QPen(self.trig_c, 1, Qt.DashLine))
+        p.drawLine(mx, ytrig, mx + 12, ytrig)
+
+        # 파형
+        n = len(self.snapshot)
+        if n == 0:
+            return
+        p.setPen(QPen(self.wave_c, 1))
+        prev_x = prev_y = None
+        step = max(1, n // pw)
+        for i in range(0, n, step):
+            x = mx + int(i / n * pw)
+            y = my + int((1.0 - (float(self.snapshot[i]) + amp_max) / (2 * amp_max)) * ph)
+            y = max(my, min(my + ph, y))
+            if prev_x is not None:
+                p.drawLine(prev_x, prev_y, x, y)
+            prev_x, prev_y = x, y
+
+        # RMS 표시
+        rms = float(np.sqrt(np.mean(self.snapshot ** 2)))
+        db  = 20 * np.log10(max(rms, 1) / 32768.0)
+        p.setPen(QPen(QColor(255, 255, 100), 1))
+        p.setFont(QFont("Monospace", 9))
+        p.drawText(mx + 10, my + 14,
+                   f"RMS: {rms:.0f}  ({db:.1f} dBFS)   trig: rising 0-cross   {disp_ms}ms/div")
+
+
 class MainWindow(QMainWindow):
     def __init__(self, q: queue.Queue):
         super().__init__()
         self.q = q
-        self.setWindowTitle("RP2040 INMP441 실시간 스펙트럼")
+        self.setWindowTitle("RP2040 INMP441  |  스펙트럼 + 파형  |  48kHz")
         self.setStyleSheet("background-color: #12121c;")
 
         self.spec = SpectrumWidget()
+        self.wave = WaveformWidget()
+
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.spec)
+        layout.setSpacing(2)
+        layout.addWidget(self.spec, stretch=3)
+        layout.addWidget(self.wave, stretch=1)
         self.setCentralWidget(container)
-        self.resize(960, 540)
+        self.resize(960, 720)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_frame)
@@ -189,9 +309,11 @@ class MainWindow(QMainWindow):
         while not self.q.empty():
             samples = self.q.get_nowait()
             self.spec.push_samples(samples)
+            self.wave.push_samples(samples)
             updated = True
         if updated:
             self.spec.update()
+            self.wave.update()
 
 
 if __name__ == "__main__":

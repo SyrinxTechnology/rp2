@@ -2,7 +2,7 @@ import usb.core, usb.util
 import numpy as np
 import sys
 
-SAMPLE_RATE = 16000
+SAMPLE_RATE = 48000
 BAR_MAX = 50
 
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
