@@ -17,6 +17,7 @@ pico_sdk_init()
 add_executable(mic_usb
     main.c
     usb_descriptors.c
+    iso_vendor.c
 )
 
 pico_generate_pio_header(mic_usb ${CMAKE_CURRENT_LIST_DIR}/i2s_rx.pio)

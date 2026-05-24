@@ -10,7 +10,7 @@ tusb_desc_device_t const desc_device = {
     .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor           = 0xCafe,
     .idProduct          = 0x4020,
-    .bcdDevice          = 0x0100,
+    .bcdDevice          = 0x0101,   // bump version: ISO variant
     .iManufacturer      = 0x01,
     .iProduct           = 0x02,
     .iSerialNumber      = 0x03,
@@ -21,14 +21,40 @@ uint8_t const *tud_descriptor_device_cb(void) {
     return (uint8_t const *)&desc_device;
 }
 
-#define EPNUM_VENDOR_OUT  0x01
-#define EPNUM_VENDOR_IN   0x81
+// ── Configuration descriptor ─────────────────────────────────────────────────
+//
+// Interface 0: Vendor Specific (Class=0xFF, SubClass=0x02, Protocol=0x00)
+//   EP 0x81: ISO IN, wMaxPacketSize=192, bInterval=1
+//            192 = 48000 Hz × 2 ch × 2 bytes / 1000 frames/s
+//
+#define EPNUM_ISO_IN   0x81
 
-#define CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN)
+#define CONFIG_TOTAL_LEN  (TUD_CONFIG_DESC_LEN \
+                         + sizeof(tusb_desc_interface_t) \
+                         + sizeof(tusb_desc_endpoint_t))
 
 uint8_t const desc_configuration[] = {
+    // Configuration descriptor
     TUD_CONFIG_DESCRIPTOR(1, 1, 0, CONFIG_TOTAL_LEN, 0x00, 100),
-    TUD_VENDOR_DESCRIPTOR(0, 0, EPNUM_VENDOR_OUT, EPNUM_VENDOR_IN, CFG_TUD_VENDOR_EPSIZE),
+
+    // Interface 0: Vendor Specific ISO IN
+    9,                              // bLength
+    TUSB_DESC_INTERFACE,            // bDescriptorType
+    0,                              // bInterfaceNumber
+    0,                              // bAlternateSetting
+    1,                              // bNumEndpoints
+    TUSB_CLASS_VENDOR_SPECIFIC,     // bInterfaceClass    = 0xFF
+    0x02,                           // bInterfaceSubClass = 0x02
+    0x00,                           // bInterfaceProtocol = 0x00
+    0,                              // iInterface
+
+    // Endpoint 0x81: ISO IN
+    7,                              // bLength
+    TUSB_DESC_ENDPOINT,             // bDescriptorType
+    EPNUM_ISO_IN,                   // bEndpointAddress   = 0x81
+    0x01,                           // bmAttributes: ISO, No Sync, Data
+    U16_TO_U8S_LE(192),             // wMaxPacketSize = 192
+    1,                              // bInterval: every 1 frame (1 ms, Full Speed)
 };
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
@@ -36,10 +62,12 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     return desc_configuration;
 }
 
+// ── String descriptors ───────────────────────────────────────────────────────
+
 static char const *string_desc_arr[] = {
     (const char[]){ 0x09, 0x04 },
     "RP2040",
-    "BulkMic",
+    "IsoMic",
     "0001",
 };
 

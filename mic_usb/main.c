@@ -3,17 +3,32 @@
 #include "hardware/pio.h"
 #include "hardware/dma.h"
 #include "hardware/clocks.h"
+#include "hardware/irq.h"
 #include "i2s_rx.pio.h"
+#include "iso_vendor.h"
 
 #define SAMPLE_RATE   48000
 #define PIN_SCK       2       // GP2=SCK, GP3=WS (side-set)
 #define PIN_SD        4       // GP4=SD (both mics share, L/R pin selects channel)
 
-// Stereo DMA buffer: 256 Left + 256 Right words (interleaved by PIO: L0,R0,L1,R1,...)
-#define BUF_SAMPLES   256
-static uint32_t i2s_buf[BUF_SAMPLES * 2];
+// 48 stereo pairs = 1 ms at 48 kHz → exactly one 192-byte ISO packet per DMA IRQ
+#define BUF_SAMPLES   48
+#define ISO_BYTES     (BUF_SAMPLES * 2 * sizeof(int16_t))   // 192
+
+static uint32_t i2s_buf[2][BUF_SAMPLES * 2];
 static int16_t  pcm_buf[BUF_SAMPLES * 2];   // interleaved int16: [L0,R0,L1,R1,...]
+
 static int dma_chan;
+static volatile int active_buf = 0;
+static volatile int buf_ready  = -1;
+
+static void dma_irq_handler(void) {
+    dma_hw->ints0 = 1u << dma_chan;
+
+    buf_ready  = active_buf;
+    active_buf ^= 1;
+    dma_channel_set_write_addr(dma_chan, i2s_buf[active_buf], true);
+}
 
 static void dma_start(void) {
     dma_channel_config c = dma_channel_get_default_config(dma_chan);
@@ -22,9 +37,9 @@ static void dma_start(void) {
     channel_config_set_write_increment(&c, true);
     channel_config_set_dreq(&c, pio_get_dreq(pio0, 0, false));
     dma_channel_configure(dma_chan, &c,
-        i2s_buf,
+        i2s_buf[active_buf],
         &pio0->rxf[0],
-        BUF_SAMPLES * 2,   // 256 Left + 256 Right words
+        BUF_SAMPLES * 2,
         true);
 }
 
@@ -37,8 +52,11 @@ int main(void) {
     uint offset = pio_add_program(pio, &i2s_rx_program);
     i2s_rx_program_init(pio, sm, offset, PIN_SCK, PIN_SD, SAMPLE_RATE);
 
-    // DMA 초기화
+    // DMA 초기화 + 인터럽트 등록
     dma_chan = dma_claim_unused_channel(true);
+    dma_channel_set_irq0_enabled(dma_chan, true);
+    irq_set_exclusive_handler(DMA_IRQ_0, dma_irq_handler);
+    irq_set_enabled(DMA_IRQ_0, true);
     dma_start();
 
     // USB 초기화
@@ -49,26 +67,19 @@ int main(void) {
     while (1) {
         tud_task();
 
-        if (!dma_channel_is_busy(dma_chan)) {
-            // INMP441 I2S 32-bit word format:
-            //   bit31        = delay bit (always 0)
-            //   bits[30:7]   = 24-bit audio, MSB first
-            //   bits[6:0]    = 0 (padding)
-            //   >> 15: maps bits[30:15] into int16
-            //
-            // i2s_buf layout (PIO FIFO push order): L0, R0, L1, R1, ...
-            for (int i = 0; i < BUF_SAMPLES; i++) {
-                pcm_buf[2 * i]     = (int16_t)(i2s_buf[2 * i]     >> 15);  // Left  (Mic A)
-                pcm_buf[2 * i + 1] = (int16_t)(i2s_buf[2 * i + 1] >> 15);  // Right (Mic B)
-            }
+        int ready = buf_ready;
+        if (ready < 0) continue;
+        buf_ready = -1;
 
-            if (tud_vendor_mounted()) {
-                // Send 256 stereo pairs = 1024 bytes
-                tud_vendor_write((uint8_t *)pcm_buf, BUF_SAMPLES * 2 * sizeof(int16_t));
-                tud_vendor_write_flush();
-            }
+        // INMP441 32-bit word:  bit31=0 (delay), bits[30:7]=24-bit audio, bits[6:0]=0
+        // (int32_t)word >> 15 maps bits[30:15] → int16
+        for (int i = 0; i < BUF_SAMPLES; i++) {
+            pcm_buf[2 * i]     = (int16_t)((int32_t)i2s_buf[ready][2 * i]     >> 15);
+            pcm_buf[2 * i + 1] = (int16_t)((int32_t)i2s_buf[ready][2 * i + 1] >> 15);
+        }
 
-            dma_start();
+        if (iso_vendor_mounted()) {
+            iso_vendor_write((uint8_t *)pcm_buf, ISO_BYTES);
         }
     }
 }

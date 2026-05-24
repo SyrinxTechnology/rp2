@@ -39,12 +39,10 @@ extern "C" {
 #define CFG_TUD_HID      0
 #define CFG_TUD_MIDI     0
 #define CFG_TUD_AUDIO    0
-#define CFG_TUD_VENDOR   1
-
-#define CFG_TUD_VENDOR_EPSIZE      64
-// 48kHz 16-bit: 256샘플 × 2바이트 = 512바이트/버퍼
-#define CFG_TUD_VENDOR_TX_BUFSIZE  4096
-#define CFG_TUD_VENDOR_RX_BUFSIZE  64
+// Vendor class driver disabled: ISO endpoint requires usbd_edpt_iso_alloc/activate
+// which is not supported by TinyUSB's built-in vendor driver on RP2040.
+// A custom class driver (iso_vendor.c) handles the ISO IN endpoint instead.
+#define CFG_TUD_VENDOR   0
 
 #ifdef __cplusplus
 }
