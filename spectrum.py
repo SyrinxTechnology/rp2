@@ -44,6 +44,8 @@ HIST_DECAY_FAST  = 0.980  # 빠른 감쇠 (~50ms)  — 바늘 위치 결정용
 ENERGY_GATE      = 15.0   # RMS < 이 값이면 SRP 업데이트 스킵
 NEEDLE_SNR       = 1.8    # 바늘 표시 최소 SNR (peak / mean)
 
+GCC_ML_ALPHA = 0.75       # GCC-ML 지수 평활 계수 — GCC_HOP=4ms 기준 τ ≈ 16 ms
+
 NEEDLE_COLOR = QColor(0, 229, 255)   # 시안 — plasma 팔레트에 없는 색
 
 # ── SRP-PHAT 사전 계산 ─────────────────────────────────────────────────────────
@@ -149,6 +151,65 @@ def _srp_joint_scan(x1: np.ndarray, x2: np.ndarray):
     # = Re{ G_m[:,None] · _SRP_PHASES.T }   shape (n_active, 181)
     joint   = np.real(G_m[:, np.newaxis] * _SRP_PHASES.T).astype(np.float32)
     srp_sum = joint.sum(axis=0)                                   # (181,)
+    return joint, srp_sum
+
+
+def _ml_state_update(x1: np.ndarray, x2: np.ndarray,
+                     gxx: np.ndarray, gyy: np.ndarray, gxy: np.ndarray):
+    """지수 평활로 PSD/크로스 스펙트럼 추정값을 갱신한다.
+
+    에너지 게이트와 무관하게 매 hop마다 호출해야 coherence가 항상 수렴 상태를 유지한다.
+    """
+    x1 = x1 - float(np.mean(x1))
+    x2 = x2 - float(np.mean(x2))
+    X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_MASK]
+    X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_MASK]
+    a  = GCC_ML_ALPHA
+    gxx = a * gxx + (1.0 - a) * (X1.real**2 + X1.imag**2)
+    gyy = a * gyy + (1.0 - a) * (X2.real**2 + X2.imag**2)
+    gxy = a * gxy + (1.0 - a) * (X1 * np.conj(X2))
+    return gxx, gyy, gxy
+
+
+def _srp_ml_scan(x1: np.ndarray, x2: np.ndarray,
+                 gxx: np.ndarray, gyy: np.ndarray, gxy: np.ndarray):
+    """SCOT(Smoothed COherence Transform) 가중치 적용 SRP 스캔.
+
+    Knapp & Carter (1976) SCOT 가중치:
+        ψ_SCOT(f) = 1 / √(G_XX(f) · G_YY(f))
+        G_SCOT(f) = ψ_SCOT · G_XY(f) = |γ(f)| · e^(j∠G_XY(f))
+
+    - coherence 크기(|γ|)가 가중치 → 신호 빈 강조, 노이즈 빈 억제
+    - 가중치가 항상 [0, 1] 범위 → GCC-ML처럼 발산하지 않음
+    - 환경 모델(diffuse field) 불필요 → robust
+    - 위상은 현재 프레임에서 획득, 가중치는 장기 평균 coherence
+
+    파라미터
+    --------
+    x1, x2   : 현재 윈도우 오디오 샘플
+    gxx, gyy : (n_active,) float64  — _ml_state_update로 갱신된 PSD 추정값
+    gxy      : (n_active,) complex128 — 크로스 스펙트럼 추정값
+
+    반환
+    ----
+    joint   : (n_active, 181) float32
+    srp_sum : (181,) float32
+    """
+    # 현재 프레임 크로스 스펙트럼 (위상 소스)
+    X1 = np.fft.rfft(x1 - float(np.mean(x1)), n=_SRP_N_FFT)[_SRP_MASK]
+    X2 = np.fft.rfft(x2 - float(np.mean(x2)), n=_SRP_N_FFT)[_SRP_MASK]
+    G_cur = X1 * np.conj(X2)
+
+    # SCOT 가중치: √(coherence²) = |γ|, 항상 [0, 1]
+    coh2 = np.abs(gxy)**2 / (gxx * gyy + 1e-12)
+    coh2 = np.clip(coh2, 0.0, 1.0)
+    w_scot = np.sqrt(coh2)          # |γ(f)|
+
+    # 현재 프레임 PHAT 위상에 SCOT 가중치 적용
+    G_scot = w_scot * G_cur / (np.abs(G_cur) + 1e-10)
+
+    joint   = np.real(G_scot[:, np.newaxis] * _SRP_PHASES.T).astype(np.float32)
+    srp_sum = joint.sum(axis=0)
     return joint, srp_sum
 
 
@@ -390,6 +451,12 @@ class JointMapWidget(QWidget):
         self._needle_active = False
         self._rms_ema: float = 0.0
 
+        # GCC-ML 지수 평활 상태 (활성 주파수 빈 수 = len(_SRP_F_M))
+        n_act = len(_SRP_F_M)
+        self._gxx = np.full(n_act, 1e-6, dtype=np.float64)
+        self._gyy = np.full(n_act, 1e-6, dtype=np.float64)
+        self._gxy = np.zeros(n_act, dtype=np.complex128)
+
     def push_samples(self, left: np.ndarray, right: np.ndarray):
         n = len(left)
         if n == 0:
@@ -417,8 +484,15 @@ class JointMapWidget(QWidget):
         # 에너지 게이팅
         rms = math.sqrt(float(np.mean(self._ring_a**2 + self._ring_b**2)) / 2)
         self._rms_ema = 0.9 * self._rms_ema + 0.1 * rms   # τ ≈ 40ms
+
+        # 상태 업데이트는 에너지 무관하게 항상 실행 (coherence 수렴 유지)
+        self._gxx, self._gyy, self._gxy = \
+            _ml_state_update(self._ring_a, self._ring_b,
+                             self._gxx, self._gyy, self._gxy)
+
         if rms >= ENERGY_GATE:
-            joint, srp = _srp_joint_scan(self._ring_a, self._ring_b)
+            joint, srp = _srp_ml_scan(self._ring_a, self._ring_b,
+                                      self._gxx, self._gyy, self._gxy)
             self._joint_acc += np.maximum(0.0, joint)
             self._srp_acc   += np.maximum(0.0, srp)
 
