@@ -7,9 +7,9 @@ import numpy as np
 import usb.core, usb.util
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout,
                               QHBoxLayout, QWidget)
-from PyQt5.QtCore import QTimer, Qt, QPoint
+from PyQt5.QtCore import QTimer, Qt, QPoint, QRect
 from PyQt5.QtGui import (QPainter, QColor, QPen, QFont,
-                         QLinearGradient, QBrush, QPolygon)
+                         QLinearGradient, QBrush, QPolygon, QImage)
 
 # ── 기본 상수 ──────────────────────────────────────────────────────────────────
 SAMPLE_RATE  = 48000
@@ -22,19 +22,47 @@ MIC_DIST_M  = 0.094                           # 마이크 간격 9.4 cm
 SOUND_SPEED = 343.0
 MAX_LAG     = int(math.ceil(MIC_DIST_M / SOUND_SPEED * SAMPLE_RATE))  # ≈ 14
 
+# 물리적 탐지각 한계
+# τ_max(정확값) = d/c × fs = 13.14 샘플  → ±90° 이론 최대
+# MAX_LAG - 1 샘플 마진 적용 시의 최대 각도:
+#   asin((MAX_LAG-1)/τ_max) ≈ 81°  → 이 이상에서 TDOA 추정이 포화·왜곡됨
+_TAU_MAX_F  = MIC_DIST_M * SAMPLE_RATE / SOUND_SPEED           # ≈ 13.14 샘플 (물리값)
+ANGLE_LIMIT = math.degrees(math.asin(min(1.0, (MAX_LAG - 1) / _TAU_MAX_F)))  # ≈ 81°
+
 GCC_WIN     = 2048   # GCC 창 크기 (~42 ms) — SNR과 반응속도의 균형점
 GCC_HOP     = 4      # 매 4 패킷(4 ms)마다 GCC 계산
 MAX_TRACKS  = 1      # 동시 추적 음원 수
 
-HIST_BINS   = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
-HIST_DECAY  = 0.997  # 빈당 감쇠
-ENERGY_GATE = 30.0   # RMS < 이 값이면 GCC 스킵 (보수적으로 낮춤)
+# 공간 앨리어싱 방지 주파수 마스크
+# f_max = c / (2d) = 343 / (2 × 0.094) ≈ 1824 Hz 이상은 TDOA 모호
+GCC_FREQ_LOW  = 500.0   # Hz — d < λ/4 구간(< 912 Hz) 제거: 공간 분해능 부족
+GCC_FREQ_HIGH = 1700.0  # Hz — 공간 앨리어싱 주파수(1824 Hz) 이하
 
-ASSOC_GATE    = 5.0  # 트랙 연결 최대 거리 (샘플 단위 τ)
-TRACK_MAX_AGE = 500  # 미갱신 허용 스텝 수 (500 × 4ms = 2 s)
-CONFIRM_HITS  = 2    # confirmed 트랙 최소 관측 횟수
+HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
+HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
+HIST_DECAY_FAST  = 0.980  # 빠른 감쇠 (~50ms)  — 바늘 위치 결정용
+ENERGY_GATE      = 15.0   # RMS < 이 값이면 SRP 업데이트 스킵
+NEEDLE_SNR       = 1.8    # 바늘 표시 최소 SNR (peak / mean)
 
-TRACK_COLORS = [QColor(255, 210, 0), QColor(0, 220, 220)]   # 노랑, 시안
+NEEDLE_COLOR = QColor(255, 210, 0)   # 노랑
+
+# ── SRP-PHAT 사전 계산 ─────────────────────────────────────────────────────────
+# GCC_WIN 고정이므로 FFT 크기, 주파수 마스크, 위상 행렬을 한 번만 계산한다.
+#
+#   srp(θ) = Re{ Σ_ω  G_PHAT(ω) · e^(j·2π·f·τ(θ)) }
+#
+# τ(θ) = d·sin(θ)/c   (연속 지연, 초 단위)
+# G_PHAT 행렬 곱: (181, n_active) @ (n_active,) → (181,)  — 매우 빠름
+_SRP_N_FFT  = 1 << int(math.ceil(math.log2(2 * GCC_WIN - 1)))   # 4096
+_SRP_FREQS  = np.fft.rfftfreq(_SRP_N_FFT, d=1.0 / SAMPLE_RATE)
+_SRP_MASK   = (_SRP_FREQS >= GCC_FREQ_LOW) & (_SRP_FREQS <= GCC_FREQ_HIGH)
+_SRP_F_M    = _SRP_FREQS[_SRP_MASK]                              # 활성 주파수 빈
+
+_SRP_ANGLES = np.arange(-90, 91, 1.0)                            # (181,)  −90°…+90°
+_SRP_TAUS   = (MIC_DIST_M / SOUND_SPEED) * np.sin(np.radians(_SRP_ANGLES))  # τ (초)
+
+# 위상 행렬: _SRP_PHASES[i, k] = e^(j·2π·f_k·τ_i)  → shape (181, n_active)
+_SRP_PHASES = np.exp(2j * np.pi * _SRP_TAUS[:, np.newaxis] * _SRP_F_M[np.newaxis, :])
 
 # ── USB 연결 ──────────────────────────────────────────────────────────────────
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
@@ -45,98 +73,91 @@ ep_in = [e for cfg in dev for intf in cfg for e in intf
          if usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN][0]
 
 
-# ── GCC-PHAT 코어 ─────────────────────────────────────────────────────────────
+# ── SRP-PHAT 코어 ─────────────────────────────────────────────────────────────
 
-def _gcc_phat_cc(x1: np.ndarray, x2: np.ndarray) -> np.ndarray:
-    """GCC-PHAT 교차상관 배열 반환 (길이 2*MAX_LAG+1)."""
-    n     = len(x1)
-    n_fft = 1 << int(math.ceil(math.log2(2 * n - 1)))
-    X1 = np.fft.rfft(x1, n=n_fft)
-    X2 = np.fft.rfft(x2, n=n_fft)
+def _srp_phat_scan(x1: np.ndarray, x2: np.ndarray) -> np.ndarray:
+    """진짜 SRP-PHAT: 181개 각도 빈(−90°…+90°, 1° 간격)의 교차상관 파워 반환.
+
+    srp(θ) = Re{ Σ_ω  G_PHAT(ω) · e^(j·2π·f·τ(θ)) }
+
+    - 정수 TDOA 격자가 아니라 각 각도에 대응하는 연속 지연 τ(θ)=d·sin(θ)/c 에서
+      직접 평가하므로 MAX_LAG 이산화 오차 없음.
+    - 위상 행렬 _SRP_PHASES 사전 계산 덕분에 행렬-벡터 곱 한 번으로 완료.
+    - 주파수 마스크 [GCC_FREQ_LOW, GCC_FREQ_HIGH] 적용 (공간 앨리어싱 방지).
+    """
+    x1 = x1 - float(np.mean(x1))
+    x2 = x2 - float(np.mean(x2))
+    X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
+    X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
     G  = X1 * np.conj(X2)
-    G /= (np.abs(G) + 1e-8)
-    cc = np.fft.irfft(G, n=n_fft)
-    return np.concatenate([cc[-MAX_LAG:], cc[:MAX_LAG + 1]])
+    G /= (np.abs(G) + 1e-8)          # PHAT 정규화
+    G_m = G[_SRP_MASK]               # 활성 주파수 빈만 추출 (n_active,)
+    return np.real(_SRP_PHASES @ G_m) # (181,)
 
 
-def _parabolic(cc: np.ndarray, i: int) -> float:
-    """피크 주변 3점 포물선 보간으로 서브샘플 오프셋 반환."""
-    if 0 < i < len(cc) - 1:
-        a, b, c = cc[i-1], cc[i], cc[i+1]
-        d = a - 2*b + c
-        return float(np.clip(0.5*(a - c) / (d if abs(d) > 1e-10 else 1e-10), -0.5, 0.5))
-    return 0.0
+def _find_peaks_srp(srp: np.ndarray, n_peaks: int = 1, min_sep: int = 15) -> list:
+    """SRP 배열(181개 빈)에서 상위 n_peaks 피크.
 
-
-def _find_peaks(cc: np.ndarray, n_peaks: int = 2, min_sep: int = 3) -> list:
-    """cc에서 상위 n_peaks 피크 추출. 반환: [(tau_frac, height), ...]"""
-    work = cc.copy()
+    포물선 보간으로 서브도(sub-degree) 정밀도의 각도를 반환한다.
+    반환: [(bin_frac, height), ...]   bin_frac 0=−90°, 90=0°, 180=+90°
+    """
+    work = srp.copy()
     out  = []
     for _ in range(n_peaks):
         i = int(np.argmax(work))
         h = float(work[i])
         if h <= 0:
             break
-        tau = (i - MAX_LAG) + _parabolic(cc, i)
-        out.append((tau, h))
+        # 포물선 보간
+        frac = 0.0
+        if 0 < i < len(work) - 1:
+            a, b, c = float(srp[i-1]), float(srp[i]), float(srp[i+1])
+            denom = a - 2*b + c
+            if abs(denom) > 1e-10:
+                frac = float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+        out.append((i + frac, h))
         work[max(0, i - min_sep): min(len(work), i + min_sep + 1)] = -np.inf
     return out
 
 
-def _tau_to_angle(tau: float) -> float:
-    sin_val = float(np.clip(tau * SOUND_SPEED / (MIC_DIST_M * SAMPLE_RATE), -1.0, 1.0))
-    return math.degrees(math.asin(sin_val))
+def _bin_to_angle(bin_frac: float) -> float:
+    """SRP 빈 인덱스(실수) → 각도(도)."""
+    return bin_frac - 90.0
 
 
-# ── Kalman 필터 (스칼라 랜덤워크) ─────────────────────────────────────────────
+def _srp_joint_scan(x1: np.ndarray, x2: np.ndarray):
+    """주파수-각도 공동 coherence 맵 + SRP 합산.
 
-class _KalmanTau:
-    __slots__ = ('tau', 'P', 'Q', 'R')
+    joint[k, i] = Re{ G_PHAT(f_k) · e^(j·2π·f_k·τ(θ_i)) }
 
-    def __init__(self, tau0: float):
-        self.tau = float(tau0)
-        self.P   = 2.0    # 초기 분산 (samples²)
-        self.Q   = 0.10   # 프로세스 노이즈 (이동 속도 허용폭)
-        self.R   = 1.0    # 측정 노이즈 (GCC_WIN 축소로 노이즈 증가 반영)
+    SOURCE 방향 θ_d에서 소리가 오면 열 i=θ_d 전체가 밝아짐.
+    srp_sum = Σ_k joint[:, i] = _srp_phat_scan 결과와 동일.
 
-    def predict(self):
-        self.P += self.Q
+    반환
+    ----
+    joint   : (n_active, 181) float32
+    srp_sum : (181,) float32
+    """
+    x1 = x1 - float(np.mean(x1))
+    x2 = x2 - float(np.mean(x2))
+    X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
+    X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
+    G  = X1 * np.conj(X2)
+    G /= (np.abs(G) + 1e-8)
+    G_m = G[_SRP_MASK]                                            # (n_active,)
+    # joint[k,i] = Re{ G_m[k] · _SRP_PHASES[i,k] }
+    # = Re{ G_m[:,None] · _SRP_PHASES.T }   shape (n_active, 181)
+    joint   = np.real(G_m[:, np.newaxis] * _SRP_PHASES.T).astype(np.float32)
+    srp_sum = joint.sum(axis=0)                                   # (181,)
+    return joint, srp_sum
 
-    def update(self, z: float):
-        K = self.P / (self.P + self.R)
-        self.tau += K * (z - self.tau)
-        self.P   *= (1.0 - K)
 
-
-# ── 단일 음원 트랙 ─────────────────────────────────────────────────────────────
-
-class _Track:
-    __slots__ = ('kf', 'age', 'hits', 'strength')
-
-    def __init__(self, tau: float, height: float):
-        self.kf       = _KalmanTau(tau)
-        self.age      = 0
-        self.hits     = 1
-        self.strength = float(height)
-
-    def predict(self):
-        self.kf.predict()
-        self.age += 1
-
-    def update(self, tau: float, height: float):
-        self.kf.update(tau)
-        self.age      = 0
-        self.hits    += 1
-        self.strength = 0.85 * self.strength + 0.15 * height
-
-    @property
-    def tau(self) -> float:   return self.kf.tau
-    @property
-    def angle(self) -> float: return _tau_to_angle(self.kf.tau)
-    @property
-    def confirmed(self) -> bool: return self.hits >= CONFIRM_HITS
-    @property
-    def alive(self) -> bool:     return self.age < TRACK_MAX_AGE
+def _plasma(v: np.ndarray) -> np.ndarray:
+    """v: (H,W) float [0,1] → (H,W,3) uint8   근사 plasma 컬러맵."""
+    r = np.clip(1.60 * v + 0.10, 0, 1)
+    g = np.clip(2.00 * v - 1.00, 0, 1)
+    b = np.clip(-2.0 * v + 0.80, 0, 0.8)
+    return (np.stack([r, g, b], axis=2) * 255).astype(np.uint8)
 
 
 # ── SpectrumWidget ─────────────────────────────────────────────────────────────
@@ -342,39 +363,35 @@ class WaveformWidget(QWidget):
         p.drawText(mx + 4, my + 11, f"{self.label}  {rms:.0f} / {db:.1f}dBFS")
 
 
-# ── DoAWidget (다중 음원 추적) ─────────────────────────────────────────────────
+# ── JointMapWidget ─────────────────────────────────────────────────────────────
 
-class DoAWidget(QWidget):
+class JointMapWidget(QWidget):
     """
-    반원형 DoA 게이지 — 최대 MAX_TRACKS 개 음원 동시 추적.
+    주파수-각도 공동 coherence 히트맵.
 
-    처리 흐름
-    ---------
-    1. 512샘플(10ms) 슬라이딩 링버퍼에 오디오 누적
-    2. 매 GCC_HOP 패킷(3ms)마다 GCC-PHAT 계산 → 상위 2 피크 추출
-    3. 각 피크를 기존 Kalman 트랙에 최근접 연결 (greedy, ASSOC_GATE 이내)
-    4. 미연결 피크 → 신규 트랙 생성 (MAX_TRACKS 이하)
-    5. TRACK_MAX_AGE 스텝 이상 미갱신 트랙 삭제
-    6. SRP 히스토그램 누적 → 지속 음원 배경 히트맵으로 표시
+    X축: 각도 −81° ~ +81°  (181 빈)
+    Y축: 주파수 GCC_FREQ_LOW ~ GCC_FREQ_HIGH  (~132 빈)
+    색상: joint[k,i] = Re{ G_PHAT(f_k) · e^(j·2π·f_k·τ(θ_i)) }
+
+    음원이 θ_d 방향에 있으면 해당 열(角度 column)이 전체 주파수에 걸쳐 밝아짐.
+    노란 수직선: SRP 누적 피크 → 추정 음원 방향.
     """
 
     def __init__(self):
         super().__init__()
         self.setMinimumSize(900, 230)
 
-        self._ring_a   = np.zeros(GCC_WIN, dtype=np.float32)
-        self._ring_b   = np.zeros(GCC_WIN, dtype=np.float32)
-        self._filled   = 0
-        self._hop_ctr  = 0
-        self._tracks: list[_Track]  = []
-        self._srp_hist = np.zeros(HIST_BINS, dtype=np.float32)
+        self._ring_a  = np.zeros(GCC_WIN, dtype=np.float32)
+        self._ring_b  = np.zeros(GCC_WIN, dtype=np.float32)
+        self._filled  = 0
+        self._hop_ctr = 0
 
-        self.bg     = QColor(18, 18, 28)
-        self.arc_c  = QColor(60, 60, 80)
-        self.tick_c = QColor(100, 100, 130)
-        self.zero_c = QColor(80, 80, 100)
+        n_freq = len(_SRP_F_M)
+        self._joint_acc = np.zeros((n_freq, HIST_BINS), dtype=np.float32)
+        self._srp_acc   = np.zeros(HIST_BINS, dtype=np.float32)
 
-    # ── 데이터 입력 ──────────────────────────────────────────────────────────
+        self._needle_deg    = 0.0
+        self._needle_active = False
 
     def push_samples(self, left: np.ndarray, right: np.ndarray):
         n = len(left)
@@ -390,178 +407,130 @@ class DoAWidget(QWidget):
         if self._filled < GCC_WIN:
             return
 
-        # 히스토그램 감쇠 (매 패킷)
-        self._srp_hist *= HIST_DECAY
+        # 감쇠 (매 패킷)
+        self._joint_acc *= HIST_DECAY
+        self._srp_acc   *= HIST_DECAY
 
-        # GCC 계산 주기 제어
+        # 계산 주기 제어
         self._hop_ctr += 1
         if self._hop_ctr < GCC_HOP:
-            for t in self._tracks:
-                t.predict()
-            self._tracks = [t for t in self._tracks if t.alive]
             return
         self._hop_ctr = 0
 
-        # 트랙 예측
-        for t in self._tracks:
-            t.predict()
-        self._tracks = [t for t in self._tracks if t.alive]
-
         # 에너지 게이팅
         rms = math.sqrt(float(np.mean(self._ring_a**2 + self._ring_b**2)) / 2)
-        if rms < ENERGY_GATE:
-            return
+        if rms >= ENERGY_GATE:
+            joint, srp = _srp_joint_scan(self._ring_a, self._ring_b)
+            self._joint_acc += np.maximum(0.0, joint)
+            self._srp_acc   += np.maximum(0.0, srp)
 
-        # GCC-PHAT → 상위 2 피크
-        cc    = _gcc_phat_cc(self._ring_a, self._ring_b)
-        peaks = _find_peaks(cc, n_peaks=MAX_TRACKS)
-        if not peaks:
-            return
-
-        # SRP 히스토그램 업데이트
-        for tau, h in peaks:
-            b = int(np.clip(round(_tau_to_angle(tau) + 90), 0, HIST_BINS - 1))
-            self._srp_hist[b] += h
-
-        # 피크 → 트랙 연결 (greedy 최근접 τ)
-        used: set[int] = set()
-        for t in self._tracks:
-            best_i, best_d = None, ASSOC_GATE
-            for i, (tau, h) in enumerate(peaks):
-                if i in used:
-                    continue
-                d = abs(tau - t.tau)
-                if d < best_d:
-                    best_d, best_i = d, i
-            if best_i is not None:
-                t.update(*peaks[best_i])
-                used.add(best_i)
-
-        # 미연결 피크 → 신규 트랙
-        for i, (tau, h) in enumerate(peaks):
-            if i not in used and len(self._tracks) < MAX_TRACKS:
-                self._tracks.append(_Track(tau, h))
-
-    # ── 그리기 헬퍼 ──────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _needle(p: QPainter, cx: int, cy: int, r: int,
-                angle_deg: float, color: QColor, scale: float = 1.0):
-        na   = math.radians(90 - angle_deg)
-        tr   = r * 0.88 * scale
-        nx   = int(cx + tr * math.cos(na))
-        ny   = int(cy - tr * math.sin(na))
-        perp = na + math.pi / 2
-        hw   = max(3, int(6 * scale))
-        bl   = QPoint(int(cx + hw * math.cos(perp)), int(cy - hw * math.sin(perp)))
-        br   = QPoint(int(cx - hw * math.cos(perp)), int(cy + hw * math.sin(perp)))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(color))
-        p.drawPolygon(QPolygon([bl, br, QPoint(nx, ny)]))
-
-    # ── paintEvent ───────────────────────────────────────────────────────────
+        # 바늘: SRP 누적 피크
+        peaks = _find_peaks_srp(self._srp_acc, n_peaks=1)
+        if peaks:
+            b, h = peaks[0]
+            snr = h / (float(np.mean(self._srp_acc)) + 1e-8)
+            if snr >= NEEDLE_SNR:
+                self._needle_deg    = _bin_to_angle(b)
+                self._needle_active = True
+                return
+        self._needle_active = False
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, self.bg)
+        p.fillRect(0, 0, w, h, QColor(18, 18, 28))
 
-        cx = w // 2
-        cy = h - 22
-        r  = min(cx - 70, cy - 30)
-        if r < 40:
+        ML, MR, MT, MB = 46, 8, 20, 28   # 여백: 왼(주파수 레이블), 오, 위, 아래(각도 레이블)
+        mw = w - ML - MR
+        mh = h - MT - MB
+        if mw < 20 or mh < 20:
             return
 
-        # ── SRP 히스토그램 히트맵 (호 바깥쪽 방사형 막대) ──
-        hist_max = float(np.max(self._srp_hist))
-        if hist_max > 1e-6:
-            for b in range(HIST_BINS):
-                v = float(self._srp_hist[b]) / hist_max
-                if v < 0.06:
-                    continue
-                deg = b - 90
-                sa  = math.radians(90 - deg)
-                r0  = r + 4
-                r1  = r0 + int(16 * v)
-                p.setPen(QPen(QColor(60, 130, 255, int(40 + 180 * v)), 2))
-                p.drawLine(int(cx + r0*math.cos(sa)), int(cy - r0*math.sin(sa)),
-                           int(cx + r1*math.cos(sa)), int(cy - r1*math.sin(sa)))
+        # ── 히트맵 이미지 생성 ──
+        vmax = float(self._joint_acc.max())
+        if vmax > 1e-8:
+            norm = (self._joint_acc / vmax).astype(np.float32)
+        else:
+            norm = self._joint_acc
 
-        # ── 반원 호 ──
-        p.setPen(QPen(self.arc_c, 2))
-        p.setBrush(Qt.NoBrush)
-        p.drawArc(cx - r, cy - r, 2*r, 2*r, 0, 180 * 16)
+        # 탐지각 한계 밖은 어둡게
+        lim_lo = int(np.clip(90 - ANGLE_LIMIT, 0, 180))
+        lim_hi = int(np.clip(90 + ANGLE_LIMIT, 0, 180))
+        mask_cols = np.zeros(HIST_BINS, dtype=np.float32)
+        mask_cols[lim_lo:lim_hi + 1] = 1.0
+        norm *= mask_cols[np.newaxis, :]   # 한계 밖 = 0
 
-        # ── 눈금 & 레이블 ──
-        ticks = [(-90, "-90°"), (-60, "-60°"), (-45, ""),
-                 (-30, "-30°"), (0, "0°"), (30, "30°"),
-                 (45, ""), (60, "60°"), (90, "90°")]
+        # 주파수 축 뒤집기 (낮은 주파수 → 아래)
+        rgb = _plasma(np.flipud(norm))                    # (n_freq, 181, 3) uint8
+        rgb = np.ascontiguousarray(rgb)
+        n_freq_img, n_ang_img = rgb.shape[:2]
+        qimg = QImage(rgb.tobytes(), n_ang_img, n_freq_img,
+                      n_ang_img * 3, QImage.Format_RGB888)
+        p.drawImage(QRect(ML, MT, mw, mh), qimg)
+
+        # ── 격자 & 각도 축 ──
         p.setFont(QFont("Monospace", 8))
-        for deg, lbl in ticks:
-            sa = math.radians(90 - deg)
-            ix = int(cx + r * math.cos(sa));  iy = int(cy - r * math.sin(sa))
-            p.setPen(QPen(self.tick_c, 1))
-            p.drawLine(ix, iy, int(cx + (r+10)*math.cos(sa)), int(cy - (r+10)*math.sin(sa)))
-            if lbl:
-                p.setPen(QPen(QColor(160, 160, 190), 1))
-                p.drawText(int(cx + (r+22)*math.cos(sa)) - 14,
-                           int(cy - (r+22)*math.sin(sa)) + 5, lbl)
+        for deg in (-60, -45, -30, 0, 30, 45, 60):
+            fx  = (deg + 90) / 180.0
+            x   = int(ML + fx * mw)
+            alpha = 180 if deg == 0 else 80
+            p.setPen(QPen(QColor(120, 120, 160, alpha), 1,
+                          Qt.SolidLine if deg == 0 else Qt.DashLine))
+            p.drawLine(x, MT, x, MT + mh)
+            p.setPen(QPen(QColor(160, 160, 190), 1))
+            lbl = f"{deg:+d}°" if deg != 0 else "0°"
+            fm = p.fontMetrics()
+            p.drawText(x - fm.horizontalAdvance(lbl) // 2, MT + mh + 14, lbl)
 
-        # ── 0° 기준선 ──
-        p.setPen(QPen(self.zero_c, 1, Qt.DashLine))
-        p.drawLine(cx, cy, cx, cy - r)
-
-        # ── 바늘: unconfirmed(희미) → confirmed(밝음) 순서로 그림 ──
-        for t in self._tracks:
-            if t.confirmed:
+        # ── 주파수 축 ──
+        for freq in (200, 400, 700, 1000, 1400, 1700):
+            if freq < _SRP_F_M[0] or freq > _SRP_F_M[-1]:
                 continue
-            idx = self._tracks.index(t) % len(TRACK_COLORS)
-            c   = TRACK_COLORS[idx]
-            self._needle(p, cx, cy, r, t.angle,
-                         QColor(c.red()//3, c.green()//3, c.blue()//3), scale=0.55)
+            idx  = int(np.searchsorted(_SRP_F_M, freq))
+            frac = 1.0 - idx / len(_SRP_F_M)          # 뒤집혀 있으므로
+            y    = int(MT + frac * mh)
+            p.setPen(QPen(QColor(80, 80, 110, 120), 1, Qt.DashLine))
+            p.drawLine(ML, y, ML + mw, y)
+            p.setPen(QPen(QColor(140, 140, 170), 1))
+            lbl = f"{freq//1000:.0f}k" if freq >= 1000 else str(freq)
+            p.drawText(2, y + 4, lbl)
 
-        for t in self._tracks:
-            if not t.confirmed:
-                continue
-            idx = self._tracks.index(t) % len(TRACK_COLORS)
-            self._needle(p, cx, cy, r, t.angle, TRACK_COLORS[idx])
+        # ── 탐지각 한계 수직선 ──
+        for lim in (ANGLE_LIMIT, -ANGLE_LIMIT):
+            fx = (lim + 90) / 180.0
+            x  = int(ML + fx * mw)
+            p.setPen(QPen(QColor(255, 120, 30, 160), 1, Qt.DashLine))
+            p.drawLine(x, MT, x, MT + mh)
 
-        # ── 중심 허브 ──
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(QColor(100, 100, 120)))
-        p.drawEllipse(cx - 7, cy - 7, 14, 14)
+        # ── 테두리 ──
+        p.setPen(QPen(QColor(70, 70, 100), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(ML, MT, mw, mh)
 
-        # ── confirmed 트랙 각도 숫자 ──
-        confirmed = [t for t in self._tracks if t.confirmed]
-        p.setFont(QFont("Monospace", 22, QFont.Bold))
-        fm = p.fontMetrics()
-        label_y = cy - r // 2
-        for i, t in enumerate(confirmed):
-            idx = self._tracks.index(t) % len(TRACK_COLORS)
-            p.setPen(QPen(TRACK_COLORS[idx], 1))
-            s    = f"{t.angle:+.1f}°"
-            xoff = (i - (len(confirmed) - 1) / 2.0) * 160
-            p.drawText(cx + int(xoff) - fm.horizontalAdvance(s) // 2, label_y, s)
+        # ── 바늘 수직선 + 각도 숫자 ──
+        if self._needle_active:
+            fx = (self._needle_deg + 90) / 180.0
+            nx = int(ML + fx * mw)
+            p.setPen(QPen(NEEDLE_COLOR, 2))
+            p.drawLine(nx, MT, nx, MT + mh)
+            s  = f"{self._needle_deg:+.1f}°"
+            p.setFont(QFont("Monospace", 15, QFont.Bold))
+            fm = p.fontMetrics()
+            lx = int(np.clip(nx - fm.horizontalAdvance(s) // 2, ML, ML + mw - fm.horizontalAdvance(s)))
+            p.drawText(lx, MT + 16, s)
 
-        # ── 하단 정보줄 ──
-        n_all  = len(self._tracks)
-        n_conf = len(confirmed)
-        p.setFont(QFont("Monospace", 9))
-        p.setPen(QPen(QColor(140, 140, 170), 1))
-        info = (f"tracks={n_all}  confirmed={n_conf}  "
-                f"win={GCC_WIN}samp({GCC_WIN*1000//SAMPLE_RATE}ms)  "
-                f"hop={GCC_HOP*BUF_SAMPLES*1000//SAMPLE_RATE}ms  "
-                f"max_lag=±{MAX_LAG}  d={MIC_DIST_M*100:.1f}cm")
+        # ── 레이블 ──
+        p.setFont(QFont("Monospace", 8))
+        p.setPen(QPen(QColor(110, 110, 150), 1))
+        info = (f"Freq-Angle Coherence  |  {_SRP_F_M[0]:.0f}–{_SRP_F_M[-1]:.0f} Hz  |  "
+                f"lim=±{ANGLE_LIMIT:.0f}°  snr≥{NEEDLE_SNR}  d={MIC_DIST_M*100:.1f}cm")
         fm2 = p.fontMetrics()
-        p.drawText(cx - fm2.horizontalAdvance(info)//2, h - 4, info)
+        p.drawText(w // 2 - fm2.horizontalAdvance(info) // 2, h - 6, info)
 
-        # ── Mic 레이블 ──
-        p.setFont(QFont("Monospace", 9))
         p.setPen(QPen(QColor(0, 180, 140), 1))
-        p.drawText(10, cy + 4, "◀ Mic A")
+        p.drawText(ML + 4, MT + mh - 4, "← Mic A")
         p.setPen(QPen(QColor(180, 100, 220), 1))
-        p.drawText(w - 70, cy + 4, "Mic B ▶")
+        p.drawText(ML + mw - 55, MT + mh - 4, "Mic B →")
 
 
 # ── AudioReader ────────────────────────────────────────────────────────────────
@@ -587,21 +556,12 @@ class MainWindow(QMainWindow):
     def __init__(self, q: queue.Queue):
         super().__init__()
         self.q = q
-        self.setWindowTitle("RP2040 INMP441 ×2  |  Multi-Source DoA  |  48kHz")
+        self.setWindowTitle("RP2040 INMP441 ×2  |  Freq-Angle Coherence Map  |  48kHz")
         self.setStyleSheet("background-color: #12121c;")
 
         self.spec_a = SpectrumWidget("Ch.A (Mic A / Left)")
         self.spec_b = SpectrumWidget("Ch.B (Mic B / Right)")
-        self.wave_a = WaveformWidget("Ch.A")
-        self.wave_b = WaveformWidget("Ch.B")
-        self.doa    = DoAWidget()
-
-        wave_row = QWidget()
-        hl = QHBoxLayout(wave_row)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(2)
-        hl.addWidget(self.wave_a)
-        hl.addWidget(self.wave_b)
+        self.doa    = JointMapWidget()
 
         container = QWidget()
         vl = QVBoxLayout(container)
@@ -609,10 +569,9 @@ class MainWindow(QMainWindow):
         vl.setSpacing(2)
         vl.addWidget(self.spec_a, stretch=2)
         vl.addWidget(self.spec_b, stretch=2)
-        vl.addWidget(wave_row,    stretch=2)
         vl.addWidget(self.doa,    stretch=3)
         self.setCentralWidget(container)
-        self.resize(980, 960)
+        self.resize(980, 760)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_frame)
@@ -624,15 +583,11 @@ class MainWindow(QMainWindow):
             left, right = self.q.get_nowait()
             self.spec_a.push_samples(left)
             self.spec_b.push_samples(right)
-            self.wave_a.push_samples(left)
-            self.wave_b.push_samples(right)
             self.doa.push_samples(left, right)
             updated = True
         if updated:
             self.spec_a.update()
             self.spec_b.update()
-            self.wave_a.update()
-            self.wave_b.update()
             self.doa.update()
 
 
