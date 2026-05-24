@@ -161,92 +161,78 @@ def _plasma(v: np.ndarray) -> np.ndarray:
 
 
 # ── SpectrumWidget ─────────────────────────────────────────────────────────────
+# 실시간 막대형 스펙트럼 — 두 채널 정상 동작 확인용
 
 class SpectrumWidget(QWidget):
     def __init__(self, label: str):
         super().__init__()
         self.label = label
-        self.setMinimumSize(900, 200)
+        self.setMinimumSize(900, 120)
 
-        self.freqs   = np.fft.rfftfreq(FFT_SIZE, d=1.0 / SAMPLE_RATE)
-        self.n_bins  = len(self.freqs)
-        self.mag_db  = np.full(self.n_bins, -90.0)
-        self.peak_db = np.full(self.n_bins, -90.0)
+        self.freqs      = np.fft.rfftfreq(FFT_SIZE, d=1.0 / SAMPLE_RATE)
+        self.n_bins     = len(self.freqs)
+        self.mag_db     = np.full(self.n_bins, -90.0)
+        self.peak_db    = np.full(self.n_bins, -90.0)
         self.peak_decay = 0.5
-
-        self.ring   = np.zeros(FFT_SIZE, dtype=np.float32)
-        self.window = np.hanning(FFT_SIZE).astype(np.float32)
-
-        self.bg      = QColor(18, 18, 28)
-        self.grid_c  = QColor(50, 50, 70)
-        self.bar_top = QColor(0, 220, 180)
-        self.bar_bot = QColor(0, 80, 200)
-        self.peak_c  = QColor(255, 80, 80)
+        self.ring       = np.zeros(FFT_SIZE, dtype=np.float32)
+        self.window     = np.hanning(FFT_SIZE).astype(np.float32)
 
     def push_samples(self, samples: np.ndarray):
-        n = len(samples)
+        n = min(len(samples), FFT_SIZE)
         if n == 0:
             return
-        if n >= FFT_SIZE:
-            samples = samples[-FFT_SIZE:]
-            n = FFT_SIZE
         self.ring = np.roll(self.ring, -n)
-        self.ring[-n:] = samples
-
-        windowed = self.ring * self.window
-        fft_out  = np.abs(np.fft.rfft(windowed)) / FFT_SIZE
-        fft_out  = np.maximum(fft_out, 1e-6)
-        new_db   = 20.0 * np.log10(fft_out / 32768.0)
-
-        alpha_rise, alpha_fall = 0.6, 0.15
+        self.ring[-n:] = samples[-n:]
+        fft_out  = np.abs(np.fft.rfft(self.ring * self.window)) / FFT_SIZE
+        new_db   = 20.0 * np.log10(np.maximum(fft_out, 1e-6) / 32768.0)
         mask = new_db > self.mag_db
-        self.mag_db = np.where(mask,
-                               alpha_rise * new_db + (1 - alpha_rise) * self.mag_db,
-                               alpha_fall * new_db + (1 - alpha_fall) * self.mag_db)
+        self.mag_db  = np.where(mask,
+                                0.6 * new_db + 0.4 * self.mag_db,
+                                0.15 * new_db + 0.85 * self.mag_db)
         self.peak_db = np.maximum(self.peak_db - self.peak_decay, self.mag_db)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, False)
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, self.bg)
+        p.fillRect(0, 0, w, h, QColor(18, 18, 28))
 
-        mx, my, mb = 60, 18, 26
-        pw = w - mx - 10
+        mx, my, mb = 46, 14, 22
+        pw = w - mx - 8
         ph = h - my - mb
         db_min, db_max = -90.0, 0.0
 
         p.setFont(QFont("Monospace", 8))
-        for db in range(0, -100, -10):
+        for db in range(0, -100, -20):
             y = my + int((db_max - db) / (db_max - db_min) * ph)
-            p.setPen(QPen(self.grid_c, 1))
+            p.setPen(QPen(QColor(50, 50, 70), 1))
             p.drawLine(mx, y, mx + pw, y)
-            p.setPen(QPen(QColor(160, 160, 180), 1))
+            p.setPen(QPen(QColor(130, 130, 150), 1))
             p.drawText(2, y + 4, f"{db:3d}")
 
-        for freq in [100, 200, 500, 1000, 2000, 4000, 8000, 12000, 16000, 20000]:
+        for freq in (500, 1000, 2000, 4000, 8000, 16000):
             if freq >= SAMPLE_RATE // 2:
                 break
             x = mx + int(freq / (SAMPLE_RATE / 2) * pw)
-            p.setPen(QPen(self.grid_c, 1))
+            p.setPen(QPen(QColor(50, 50, 70), 1))
             p.drawLine(x, my, x, my + ph)
             lbl = f"{freq//1000}k" if freq >= 1000 else str(freq)
-            p.setPen(QPen(QColor(160, 160, 180), 1))
-            p.drawText(x - 12, h - 4, lbl)
+            p.setPen(QPen(QColor(130, 130, 150), 1))
+            p.drawText(x - 10, h - 5, lbl)
 
-        bin_w = max(1, pw // self.n_bins)
-        grad  = QLinearGradient(0, my, 0, my + ph)
-        grad.setColorAt(0.0, self.bar_top)
-        grad.setColorAt(1.0, self.bar_bot)
+        grad = QLinearGradient(0, my, 0, my + ph)
+        grad.setColorAt(0.0, QColor(0, 220, 180))
+        grad.setColorAt(1.0, QColor(0, 80, 200))
         p.setBrush(QBrush(grad))
         p.setPen(Qt.NoPen)
+        bin_w = max(1, pw // self.n_bins)
         for i in range(self.n_bins):
             x     = mx + int(i / self.n_bins * pw)
             db    = float(np.clip(self.mag_db[i], db_min, db_max))
-            bar_h = min(int((db_max - db) / (db_max - db_min) * ph), ph)
-            p.drawRect(x, my + ph - (ph - bar_h), bin_w - 1, ph - bar_h)
+            bar_h = int((db_max - db) / (db_max - db_min) * ph)
+            p.drawRect(x, my + ph - bar_h, bin_w - 1, bar_h)
 
-        p.setPen(QPen(self.peak_c, 1))
+        p.setPen(QPen(QColor(255, 80, 80), 1))
         for i in range(self.n_bins - 1):
             x1 = mx + int(i / self.n_bins * pw)
             x2 = mx + int((i + 1) / self.n_bins * pw)
@@ -254,10 +240,8 @@ class SpectrumWidget(QWidget):
             y2 = my + int((db_max - float(np.clip(self.peak_db[i+1], db_min, db_max))) / (db_max - db_min) * ph)
             p.drawLine(x1, y1, x2, y2)
 
-        peak_val = float(np.max(self.mag_db))
-        p.setPen(QPen(QColor(255, 255, 100), 1))
-        p.setFont(QFont("Monospace", 9))
-        p.drawText(mx + 10, my + 14, f"{self.label}  Peak: {peak_val:.1f} dBFS")
+        p.setPen(QPen(QColor(200, 200, 210), 1))
+        p.drawText(mx + 6, my + 12, f"{self.label}  Peak: {float(np.max(self.mag_db)):.1f} dBFS")
 
 
 # ── WaveformWidget ─────────────────────────────────────────────────────────────
@@ -604,6 +588,100 @@ class JointMapWidget(QWidget):
         p.drawText(ML + mw - 55, MT + mh - 4, "Mic B →")
 
 
+# ── AngleTimeWidget ────────────────────────────────────────────────────────────
+# 각도×시간 워터폴: X=시간(좌→우), Y=각도(−ANGLE_LIMIT~+ANGLE_LIMIT), 색=SRP
+
+_ATW_NCOLS = 300   # 컬럼 수 — SpectrogramWidget 과 동일 → 3초 이력
+_ATW_HOP   = 10    # push_samples 10회마다 컬럼 추가
+
+
+class AngleTimeWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(900, 100)
+        self._buf          = np.zeros((HIST_BINS, _ATW_NCOLS), dtype=np.float32)
+        self._ctr          = 0
+        self._needle_deg   = 0.0
+        self._needle_active= False
+
+    # JointMapWidget 이 계산한 바늘 위치를 update_frame 에서 동기화
+    def set_needle(self, deg: float, active: bool):
+        self._needle_deg    = deg
+        self._needle_active = active
+
+    def push_samples(self, left: np.ndarray, right: np.ndarray):
+        self._ctr += 1
+        if self._ctr < _ATW_HOP:
+            return
+        self._ctr = 0
+        srp = _srp_phat_scan(left, right)
+        self._buf = np.roll(self._buf, -1, axis=1)
+        self._buf[:, -1] = srp
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor(18, 18, 28))
+
+        ML, MR, MT, MB = 46, 8, 4, 20
+        mw = w - ML - MR
+        mh = h - MT - MB
+        if mw < 20 or mh < 20:
+            return
+
+        # ── 히트맵 ──
+        vmax = float(self._buf.max())
+        norm = (self._buf / vmax).astype(np.float32) if vmax > 1e-8 else self._buf
+        # HIST_BINS 행을 Y=각도 기준으로 배치: 행 0 = -90°(아래), 행 180 = +90°(위)
+        rgb  = _plasma(np.flipud(norm))   # 낮은 각도 → 아래
+        rgb  = np.ascontiguousarray(rgb)
+        nr, nc = rgb.shape[:2]
+        qimg = QImage(rgb.tobytes(), nc, nr, nc * 3, QImage.Format_RGB888)
+        p.drawImage(QRect(ML, MT, mw, mh), qimg)
+
+        # ── 각도 축 ──
+        p.setFont(QFont("Monospace", 8))
+        for deg in (-60, -30, 0, 30, 60):
+            frac = 1.0 - (deg + 90) / 180.0        # 뒤집기 보정
+            y    = int(MT + frac * mh)
+            alpha = 200 if deg == 0 else 90
+            p.setPen(QPen(QColor(120, 120, 160, alpha), 1,
+                          Qt.SolidLine if deg == 0 else Qt.DashLine))
+            p.drawLine(ML, y, ML + mw, y)
+            p.setPen(QPen(QColor(150, 150, 180), 1))
+            lbl = f"{deg:+d}°" if deg != 0 else "0°"
+            fm  = p.fontMetrics()
+            p.drawText(ML - fm.horizontalAdvance(lbl) - 2, y + 4, lbl)
+
+        # ── ANGLE_LIMIT 수평선 ──
+        for lim in (ANGLE_LIMIT, -ANGLE_LIMIT):
+            frac = 1.0 - (lim + 90) / 180.0
+            y    = int(MT + frac * mh)
+            p.setPen(QPen(QColor(255, 120, 30, 160), 1, Qt.DashLine))
+            p.drawLine(ML, y, ML + mw, y)
+
+        # ── 현재 바늘 위치를 오른쪽 끝 수평선으로 표시 ──
+        if self._needle_active:
+            frac = 1.0 - (self._needle_deg + 90) / 180.0
+            ny   = int(MT + frac * mh)
+            p.setPen(QPen(NEEDLE_COLOR, 3))
+            p.drawLine(ML + mw - 20, ny, ML + mw, ny)
+
+        # ── 시간 축 레이블 ──
+        total_s = _ATW_NCOLS * _ATW_HOP / 1000.0
+        p.setPen(QPen(QColor(80, 80, 100), 1))
+        p.drawText(ML + 2,       MT + mh + 14, f"−{total_s:.1f}s")
+        p.drawText(ML + mw - 22, MT + mh + 14, "now")
+
+        # ── 테두리 + 레이블 ──
+        p.setPen(QPen(QColor(70, 70, 100), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(ML, MT, mw, mh)
+        p.setPen(QPen(QColor(180, 180, 200), 1))
+        p.drawText(ML + 6, MT + mh - 5, "Angle vs Time")
+
+
 # ── AudioReader ────────────────────────────────────────────────────────────────
 
 class AudioReader(threading.Thread):
@@ -634,13 +712,19 @@ class MainWindow(QMainWindow):
         self.spec_b = SpectrumWidget("Ch.B (Mic B / Right)")
         self.doa    = JointMapWidget()
 
+        spec_row = QWidget()
+        hl = QHBoxLayout(spec_row)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(2)
+        hl.addWidget(self.spec_a, stretch=1)
+        hl.addWidget(self.spec_b, stretch=1)
+
         container = QWidget()
         vl = QVBoxLayout(container)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(2)
-        vl.addWidget(self.spec_a, stretch=2)
-        vl.addWidget(self.spec_b, stretch=2)
-        vl.addWidget(self.doa,    stretch=3)
+        vl.addWidget(spec_row, stretch=2)
+        vl.addWidget(self.doa, stretch=5)
         self.setCentralWidget(container)
         self.resize(980, 760)
 
