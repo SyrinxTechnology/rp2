@@ -7,7 +7,7 @@ import numpy as np
 import usb.core, usb.util
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout,
                               QHBoxLayout, QWidget)
-from PyQt5.QtCore import QTimer, Qt, QPoint, QRect
+from PyQt5.QtCore import QTimer, Qt, QPoint, QRect, QThread
 from PyQt5.QtGui import (QPainter, QColor, QPen, QFont,
                          QLinearGradient, QBrush, QPolygon, QImage)
 
@@ -193,6 +193,12 @@ class SpectrumWidget(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p):
         p.setRenderHint(QPainter.Antialiasing, False)
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QColor(18, 18, 28))
@@ -297,6 +303,12 @@ class WaveformWidget(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p):
         p.setRenderHint(QPainter.Antialiasing, False)
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, self.bg)
@@ -376,6 +388,7 @@ class JointMapWidget(QWidget):
 
         self._needle_deg    = 0.0
         self._needle_active = False
+        self._rms_ema: float = 0.0
 
     def push_samples(self, left: np.ndarray, right: np.ndarray):
         n = len(left)
@@ -403,6 +416,7 @@ class JointMapWidget(QWidget):
 
         # 에너지 게이팅
         rms = math.sqrt(float(np.mean(self._ring_a**2 + self._ring_b**2)) / 2)
+        self._rms_ema = 0.9 * self._rms_ema + 0.1 * rms   # τ ≈ 40ms
         if rms >= ENERGY_GATE:
             joint, srp = _srp_joint_scan(self._ring_a, self._ring_b)
             self._joint_acc += np.maximum(0.0, joint)
@@ -421,6 +435,12 @@ class JointMapWidget(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p):
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QColor(18, 18, 28))
 
@@ -438,6 +458,10 @@ class JointMapWidget(QWidget):
             norm = (self._joint_acc / vmax).astype(np.float32)
         else:
             norm = self._joint_acc
+
+        # 신호 에너지에 따라 밝기 조절: 조용할 때 → 검정, 클 때 → 최대 밝기
+        energy_gain = float(np.clip(math.tanh(self._rms_ema / ENERGY_GATE), 0.0, 1.0))
+        norm = (norm * energy_gain).astype(np.float32)
 
         # 탐지각 한계 밖은 어둡게
         lim_lo = int(np.clip(90 - ANGLE_LIMIT, 0, 180))
@@ -620,6 +644,12 @@ class AngleTimeWidget(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p):
         p.setRenderHint(QPainter.Antialiasing, False)
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QColor(18, 18, 28))
@@ -684,13 +714,18 @@ class AngleTimeWidget(QWidget):
 
 # ── AudioReader ────────────────────────────────────────────────────────────────
 
-class AudioReader(threading.Thread):
+class AudioReader(QThread):
     def __init__(self, q: queue.Queue):
-        super().__init__(daemon=True)
+        super().__init__()
         self.q = q
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+        self.wait(600)   # 최대 600 ms 대기 (timeout=200 ms 전송 완료 후 여유)
 
     def run(self):
-        while True:
+        while not self._stop.is_set():
             try:
                 raw     = bytes(ep_in.read(USB_READ, timeout=200))
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
@@ -726,7 +761,7 @@ class MainWindow(QMainWindow):
         vl.addWidget(spec_row, stretch=2)
         vl.addWidget(self.doa, stretch=5)
         self.setCentralWidget(container)
-        self.resize(980, 760)
+        self.resize(800, 760)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_frame)
@@ -748,8 +783,10 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    q   = queue.Queue(maxsize=128)
-    AudioReader(q).start()
+    q      = queue.Queue(maxsize=128)
+    reader = AudioReader(q)
+    reader.start()
+    app.aboutToQuit.connect(reader.stop)
     win = MainWindow(q)
     win.show()
     sys.exit(app.exec_())
