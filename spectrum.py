@@ -44,7 +44,7 @@ HIST_DECAY_FAST  = 0.980  # 빠른 감쇠 (~50ms)  — 바늘 위치 결정용
 ENERGY_GATE      = 15.0   # RMS < 이 값이면 SRP 업데이트 스킵
 NEEDLE_SNR       = 1.8    # 바늘 표시 최소 SNR (peak / mean)
 
-NEEDLE_COLOR = QColor(255, 210, 0)   # 노랑
+NEEDLE_COLOR = QColor(0, 229, 255)   # 시안 — plasma 팔레트에 없는 색
 
 # ── SRP-PHAT 사전 계산 ─────────────────────────────────────────────────────────
 # GCC_WIN 고정이므로 FFT 크기, 주파수 마스크, 위상 행렬을 한 번만 계산한다.
@@ -445,6 +445,8 @@ class JointMapWidget(QWidget):
         mh = h - MT - MB
         if mw < 20 or mh < 20:
             return
+        f_lo = float(_SRP_F_M[0])
+        f_hi = float(_SRP_F_M[-1])
 
         # ── 히트맵 이미지 생성 ──
         vmax = float(self._joint_acc.max())
@@ -495,6 +497,46 @@ class JointMapWidget(QWidget):
             lbl = f"{freq//1000:.0f}k" if freq >= 1000 else str(freq)
             p.drawText(2, y + 4, lbl)
 
+        # ── 등위상선 (iso-phase contours) ──
+        # φ(f, θ) = 2π·f·d·sin(θ)/c = 상수
+        # → f = φ·c / (2π·d·sin(θ))  ≡ k / sin(θ),  k = φ·c/(2π·d)
+        iso_contours = [
+            (math.pi / 4,  QColor(80,  180, 255, 100), "π/4"),
+            (math.pi / 2,  QColor(80,  230, 255, 140), "π/2"),
+            (3*math.pi/4,  QColor(130, 255, 190, 160), "3π/4"),
+            (math.pi,      QColor(255, 100,  40, 200), "π(alias)"),
+        ]
+        p.setFont(QFont("Monospace", 7))
+        for phi, iso_color, iso_lbl in iso_contours:
+            k = phi * SOUND_SPEED / (2.0 * math.pi * MIC_DIST_M)
+            style = Qt.DashLine if phi < math.pi else Qt.SolidLine
+            pts_pos: list[tuple[int, int]] = []
+            pts_neg: list[tuple[int, int]] = []
+            for th_deg in np.arange(0.5, 82.0, 0.3):
+                sin_t = math.sin(math.radians(th_deg))
+                f_iso = k / sin_t
+                if f_iso > f_hi:
+                    continue
+                if f_iso < f_lo:
+                    break
+                x_r = int(ML + ( th_deg + 90) / 180.0 * mw)
+                x_l = int(ML + (-th_deg + 90) / 180.0 * mw)
+                fy  = 1.0 - (f_iso - f_lo) / (f_hi - f_lo)
+                y   = int(MT + fy * mh)
+                pts_pos.append((x_r, y))
+                pts_neg.append((x_l, y))
+            if not pts_pos:
+                continue
+            pen = QPen(iso_color, 1, style)
+            p.setPen(pen)
+            for pts in (pts_pos, pts_neg):
+                for i in range(len(pts) - 1):
+                    p.drawLine(pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1])
+            # 오른쪽 끝 라벨 (가장 작은 θ 지점 — y 최소)
+            lx, ly = pts_pos[0]
+            p.setPen(QPen(iso_color, 1))
+            p.drawText(lx + 2, max(MT + 9, ly - 2), iso_lbl)
+
         # ── 탐지각 한계 수직선 ──
         for lim in (ANGLE_LIMIT, -ANGLE_LIMIT):
             fx = (lim + 90) / 180.0
@@ -507,16 +549,45 @@ class JointMapWidget(QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawRect(ML, MT, mw, mh)
 
-        # ── 바늘 수직선 + 각도 숫자 ──
-        if self._needle_active:
-            fx = (self._needle_deg + 90) / 180.0
-            nx = int(ML + fx * mw)
-            p.setPen(QPen(NEEDLE_COLOR, 2))
-            p.drawLine(nx, MT, nx, MT + mh)
-            s  = f"{self._needle_deg:+.1f}°"
+        # ── 바늘 등위상 곡선 + 각도 숫자 ──
+        # f_ref = 기하평균 주파수를 앵커로 사용
+        # f(θ) = f_ref·sin(θ₀)/sin(θ)   — θ₀ 에서 f_ref 를 통과하는 등위상선
+        if self._needle_active and abs(self._needle_deg) >= 1.0:
+            theta_0 = self._needle_deg
+            f_ref   = math.sqrt(f_lo * f_hi)
+            k_n     = f_ref * math.sin(math.radians(theta_0))
+            sign    = 1 if theta_0 > 0 else -1
+            needle_pts: list[tuple[int, int]] = []
+            for th_deg in np.arange(sign * 0.3, sign * 82.0, sign * 0.3):
+                sin_t = math.sin(math.radians(th_deg))
+                if abs(sin_t) < 1e-9:
+                    continue
+                f_iso = k_n / sin_t
+                if f_iso > f_hi:
+                    continue
+                if f_iso < f_lo:
+                    break
+                xp = int(ML + (th_deg + 90) / 180.0 * mw)
+                yp = int(MT + (1.0 - (f_iso - f_lo) / (f_hi - f_lo)) * mh)
+                needle_pts.append((xp, yp))
+            p.setPen(QPen(NEEDLE_COLOR, 3))
+            for i in range(len(needle_pts) - 1):
+                p.drawLine(needle_pts[i][0], needle_pts[i][1],
+                           needle_pts[i+1][0], needle_pts[i+1][1])
+            # 앵커점 (θ₀, f_ref) 에 작은 원 표시
+            ax  = int(ML + (theta_0 + 90) / 180.0 * mw)
+            ay  = int(MT + (1.0 - (f_ref - f_lo) / (f_hi - f_lo)) * mh)
+            p.setBrush(NEEDLE_COLOR)
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(ax - 4, ay - 4, 8, 8)
+            p.setBrush(Qt.NoBrush)
+            # 각도 라벨
+            s  = f"{theta_0:+.1f}°"
             p.setFont(QFont("Monospace", 15, QFont.Bold))
+            p.setPen(QPen(NEEDLE_COLOR, 1))
             fm = p.fontMetrics()
-            lx = int(np.clip(nx - fm.horizontalAdvance(s) // 2, ML, ML + mw - fm.horizontalAdvance(s)))
+            lx = int(np.clip(ax - fm.horizontalAdvance(s) // 2,
+                             ML, ML + mw - fm.horizontalAdvance(s)))
             p.drawText(lx, MT + 16, s)
 
         # ── 레이블 ──
