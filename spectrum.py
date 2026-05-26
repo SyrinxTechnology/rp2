@@ -25,13 +25,12 @@ MIC_POSITIONS = np.array([
     [ -15,  +16],  # Mic2  (-38.10, +40.64 mm)  Group A Right
     [   0,  +16],  # Mic3  (  0.00, +40.64 mm)  Group B Left   ← 기판1 중앙 원점
     [ +14,  +16],  # Mic4  (+35.56, +40.64 mm)  Group B Right
-    [+102,  +16],  # Mic5  (+259.08,+40.64 mm)  Group C Left
+    [ +52,  +16],  # Mic5  (+132.08,+40.64 mm)  Group C Left
 ], dtype=float) * PITCH
 
-# SRP에 사용할 수평(X축) 마이크 쌍 (0-indexed)
-# Mic2·3·4: 중고역(600Hz~), Mic5 쌍: 저역(~144-729Hz) 커버
-SRP_PAIRS = [(1, 2), (1, 3), (2, 3),   # Mic2-Mic3, Mic2-Mic4, Mic3-Mic4
-             (1, 4), (2, 4), (3, 4)]   # Mic2-Mic5, Mic3-Mic5, Mic4-Mic5
+# Mic4-Mic5(97mm) 만 Mic5 쌍으로 사용: 97mm는 4kHz 그레이팅 로브가 -22°~-90° 범위
+# Mic2-Mic5(170mm), Mic3-Mic5(132mm)는 4kHz에서 로브가 0° 근처에 생겨 제외
+SRP_PAIRS = [(1, 2), (1, 3), (2, 3), (3, 4)]
 
 SOUND_SPEED = 343.0
 
@@ -52,13 +51,11 @@ GCC_WIN     = 512    # GCC 창 크기 (32 ms @ 16kHz) — 고속 물체 추적�
 GCC_HOP     = 2      # 매 2 패킷(2 ms)마다 GCC 계산 → 500 Hz 업데이트
 MAX_TRACKS  = 1      # 동시 추적 음원 수
 
-# 공간 앨리어싱 방지 주파수 마스크
-# 쌍별 하한: f_lo_k = max(GCC_FREQ_ABS_MIN, c / (8·|Δx_k|))  ← λ/8 기준
-# 쌍별 상한: f_hi_k = min(c / (2·|Δx_k|) · ALIASING_MARGIN, Nyquist)
-# 짧은 베이스라인(Mic2-Mic4 등): 하한 ~582Hz,  상한 ~2328Hz
-# 긴  베이스라인(Mic2-Mic5 등): 하한 ~144Hz,  상한 ~548Hz  ← 저대역 커버
-GCC_FREQ_ABS_MIN = 100.0  # Hz — 절대 하한 (구조 공진 등 제거)
-ALIASING_MARGIN  = 0.95   # 쌍별 f_alias 대비 마진 (각 쌍 상한 = f_alias × margin)
+# 주파수 마스크: 절대 하한/상한 + 쌍별 aliasing 상한 적용
+# 짧은 쌍(38mm): 300~4000Hz (aliasing 없음)
+# Mic5 쌍(96~170mm): 300~f_alias×0.95 (grating lobe 방지)
+SRP_F_LO = 300.0   # Hz — 절대 하한
+SRP_F_HI = 4000.0  # Hz — 절대 상한 (짧은 쌍 기준)
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
@@ -67,7 +64,6 @@ ENERGY_GATE      = 6.0    # RMS < 이 값이면 SRP 업데이트 스킵
 BRIGHTNESS_REF   = 15.0   # 히트맵 밝기 tanh 기준치 (조용=어둡, 큰소리=밝음)
 NEEDLE_SNR       = 1.5    # 바늘 표시 최소 SNR (peak / mean)
 
-GCC_ML_ALPHA = 0.75       # GCC-ML 지수 평활 계수 — GCC_HOP=4ms 기준 τ ≈ 16 ms
 
 NEEDLE_COLOR = QColor(0, 229, 255)   # 시안 — plasma 팔레트에 없는 색
 
@@ -85,15 +81,14 @@ _SRP_ANGLES = np.arange(-90, 91, 1.0)                            # (181,) −90�
 
 _SRP_PHASES_LIST:      list = []
 _SRP_DX_LIST:          list = []   # 각 쌍의 X방향 베이스라인 (m)
-_SRP_FMASK_LIST:       list = []   # FFT 전체 빈 중 쌍별 활성 마스크
-_SRP_F_HI_LIST:        list = []   # 쌍별 주파수 상한 (Hz)
+_SRP_FMASK_LIST:       list = []   # 쌍별 활성 주파수 마스크
+_SRP_F_HI_LIST:        list = []   # 쌍별 상한
 
 for _pi, _pj in SRP_PAIRS:
     _dx      = float(MIC_POSITIONS[_pj, 0] - MIC_POSITIONS[_pi, 0])
-    _f_alias = SOUND_SPEED / (2 * abs(_dx))
-    _f_hi_k  = min(_f_alias * ALIASING_MARGIN, SAMPLE_RATE / 2 * ALIASING_MARGIN)
-    _f_lo_k  = max(GCC_FREQ_ABS_MIN, SOUND_SPEED / (8 * abs(_dx)))   # λ/8 기준
-    _mask_k  = (_SRP_FREQS >= _f_lo_k) & (_SRP_FREQS <= _f_hi_k)
+    _f_alias = SOUND_SPEED / (2.0 * abs(_dx))
+    _f_hi_k  = min(_f_alias * 0.95, SRP_F_HI)   # aliasing 상한 또는 절대 상한 중 작은 값
+    _mask_k  = (_SRP_FREQS >= SRP_F_LO) & (_SRP_FREQS <= _f_hi_k)
     _f_m_k   = _SRP_FREQS[_mask_k]
     _taus    = (_dx / SOUND_SPEED) * np.sin(np.radians(_SRP_ANGLES))
     _SRP_FMASK_LIST.append(_mask_k)
@@ -211,67 +206,6 @@ def _srp_joint_scan_multi(mics: list):
     return joint, srp_sum
 
 
-def _ml_state_update_multi(mics: list,
-                           gxx_list: list, gyy_list: list, gxy_list: list):
-    """멀티페어 지수 평활 PSD/크로스 스펙트럼 상태 갱신.
-
-    에너지 게이트와 무관하게 매 hop마다 호출해야 coherence가 항상 수렴 상태를 유지한다.
-    gxx_list / gyy_list / gxy_list: 쌍별 추정값 리스트 (len = len(SRP_PAIRS))
-    """
-    a = GCC_ML_ALPHA
-    new_gxx, new_gyy, new_gxy = [], [], []
-    for k, (i, j) in enumerate(SRP_PAIRS):
-        x1 = mics[i] - float(np.mean(mics[i]))
-        x2 = mics[j] - float(np.mean(mics[j]))
-        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]  # 쌍별 주파수
-        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]
-        new_gxx.append(a * gxx_list[k] + (1.0 - a) * (X1.real**2 + X1.imag**2))
-        new_gyy.append(a * gyy_list[k] + (1.0 - a) * (X2.real**2 + X2.imag**2))
-        new_gxy.append(a * gxy_list[k] + (1.0 - a) * (X1 * np.conj(X2)))
-    return new_gxx, new_gyy, new_gxy
-
-
-def _srp_ml_scan_multi(mics: list,
-                       gxx_list: list, gyy_list: list, gxy_list: list):
-    """멀티페어 SCOT(Smoothed COherence Transform) 가중치 SRP 스캔.
-
-    Knapp & Carter (1976) SCOT 가중치:
-        ψ_SCOT(f) = 1 / √(G_XX(f) · G_YY(f))
-        G_SCOT(f) = ψ_SCOT · G_XY(f) = |γ(f)| · e^(j∠G_XY(f))
-
-    - coherence 크기(|γ|)가 가중치 → 신호 빈 강조, 노이즈 빈 억제
-    - 가중치가 항상 [0, 1] 범위 → 발산하지 않음
-    - 위상은 현재 프레임, 가중치는 장기 평균 coherence
-
-    파라미터
-    --------
-    mics                    : 4채널 신호 리스트
-    gxx_list / gyy_list     : 쌍별 (n_active,) float64 PSD 추정값
-    gxy_list                : 쌍별 (n_active,) complex128 크로스 스펙트럼
-
-    반환
-    ----
-    joint   : (n_active, 181) float32
-    srp_sum : (181,) float32
-    """
-    n_freq = len(_SRP_F_M)
-    joint  = np.zeros((n_freq, HIST_BINS), dtype=np.float32)
-    for k, (i, j) in enumerate(SRP_PAIRS):
-        x1 = mics[i] - float(np.mean(mics[i]))
-        x2 = mics[j] - float(np.mean(mics[j]))
-        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]  # 쌍별 주파수
-        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]
-        G_cur = X1 * np.conj(X2)
-
-        coh2   = np.abs(gxy_list[k])**2 / (gxx_list[k] * gyy_list[k] + 1e-12)
-        coh2   = np.clip(coh2, 0.0, 1.0)
-        w_scot = np.sqrt(coh2)
-        G_scot = w_scot * G_cur / (np.abs(G_cur) + 1e-10)
-
-        sm = _SRP_PAIR_SUBMASK_LIST[k]
-        joint[sm] += np.real(G_scot[:, np.newaxis] * _SRP_PHASES_LIST[k].T).astype(np.float32)
-    srp_sum = joint.sum(axis=0)
-    return joint, srp_sum
 
 
 def _plasma(v: np.ndarray) -> np.ndarray:
@@ -511,11 +445,6 @@ class JointMapWidget(QWidget):
         self._needle_active = False
         self._rms_ema: float = 0.0
 
-        # GCC-ML 지수 평활 상태 (쌍별 활성 주파수 빈 수: 각 쌍마다 다름)
-        self._gxx_list = [np.full(int(m.sum()), 1e-6, dtype=np.float64) for m in _SRP_FMASK_LIST]
-        self._gyy_list = [np.full(int(m.sum()), 1e-6, dtype=np.float64) for m in _SRP_FMASK_LIST]
-        self._gxy_list = [np.zeros(int(m.sum()), dtype=np.complex128)   for m in _SRP_FMASK_LIST]
-
     def push_samples(self, mics: tuple):
         """mics: (mic1, mic2, mic3, mic4, mic5) 채널별 샘플 배열."""
         n = len(mics[0])
@@ -546,14 +475,8 @@ class JointMapWidget(QWidget):
         )
         self._rms_ema = 0.9 * self._rms_ema + 0.1 * rms   # τ ≈ 40ms
 
-        # 상태 업데이트는 에너지 무관하게 항상 실행 (coherence 수렴 유지)
-        self._gxx_list, self._gyy_list, self._gxy_list = \
-            _ml_state_update_multi(self._rings,
-                                   self._gxx_list, self._gyy_list, self._gxy_list)
-
         if rms >= ENERGY_GATE:
-            joint, srp = _srp_ml_scan_multi(self._rings,
-                                            self._gxx_list, self._gyy_list, self._gxy_list)
+            joint, srp = _srp_joint_scan_multi(self._rings)
             self._joint_acc += np.maximum(0.0, joint)
             self._srp_acc   += np.maximum(0.0, srp)
 

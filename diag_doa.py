@@ -1,48 +1,89 @@
 """
-DoA 진단 스크립트 — 실시간 쌍별 TDOA / 각도 출력
-==================================================
-실행하면 0.5초마다 한 줄씩 출력한다.
-소리를 내면서 각 쌍의 TDOA와 추정 각도를 직접 확인한다.
-
+DoA 진단 스크립트 — SRP-PHAT 실시간 각도 출력 (spectrum.py 동일 알고리즘)
+==========================================================================
 사용법:
-  uv run diag_doa.py
-  Ctrl-C 로 종료
+  uv run diag_doa.py              # Ctrl-C로 종료
+  uv run diag_doa.py 10           # 10초 후 자동 종료
+  uv run diag_doa.py 10 out.csv   # 10초 수집 후 CSV 저장
 """
 
-import math, time
+import math, sys, time, os
 import numpy as np
 import usb.core, usb.util
 
+# ── 커맨드라인 인자 ─────────────────────────────────────────────────────────────
+_args    = sys.argv[1:]
+DURATION = float(_args[0]) if len(_args) >= 1 else None
+OUTFILE  = _args[1]        if len(_args) >= 2 else None
+
 # ── 파라미터 (spectrum.py 와 동일) ─────────────────────────────────────────────
-SAMPLE_RATE   = 16000
-BUF_SAMPLES   = 16
-USB_READ      = BUF_SAMPLES * 5 * 2
-PITCH         = 0.00254
-MIC_POSITIONS = np.array([[-15,-16],[-15,+16],[0,+16],[+14,+16],[+102,+16]], dtype=float) * PITCH
-SRP_PAIRS     = [(1,2),(1,3),(2,3),(1,4),(2,4),(3,4)]
-PAIR_NAMES    = ["M2-M3","M2-M4","M3-M4","M2-M5","M3-M5","M4-M5"]
-SOUND_SPEED   = 343.0
-GCC_WIN       = 512
-GCC_FREQ_ABS_MIN = 100.0   # 쌍별 하한 = max(GCC_FREQ_ABS_MIN, c/(8·|Δx|))
-ALIASING_MARGIN  = 0.95
-UPDATE_PACKETS   = 8   # ~8ms마다 출력
+SAMPLE_RATE      = 16000
+BUF_SAMPLES      = 16
+USB_READ         = BUF_SAMPLES * 5 * 2
+PITCH            = 0.00254
+MIC_POSITIONS    = np.array([[-15,-16],[-15,+16],[0,+16],[+14,+16],[+52,+16]], dtype=float) * PITCH
+# Mic4-Mic5(97mm) 만 Mic5 쌍으로 사용: 97mm는 4kHz 그레이팅 로브가 -22°~-90° 범위
+# Mic2-Mic5(170mm), Mic3-Mic5(132mm)는 4kHz에서 로브가 0° 근처에 생겨 제외
+SRP_PAIRS        = [(1,2),(1,3),(2,3),(3,4)]
+SOUND_SPEED      = 343.0
+GCC_WIN          = 512
+GCC_HOP          = 2
+SRP_F_LO         = 300.0   # Hz — 절대 하한
+SRP_F_HI         = 4000.0  # Hz — 짧은 쌍 기준 절대 상한
+HIST_BINS        = 181
+ENERGY_GATE      = 6.0
+NEEDLE_SNR       = 1.5
+UPDATE_PACKETS   = GCC_HOP
 
-# ── 파생 상수 ──────────────────────────────────────────────────────────────────
-N_FFT   = 1 << int(math.ceil(math.log2(2 * GCC_WIN - 1)))
-FREQS   = np.fft.rfftfreq(N_FFT, d=1.0 / SAMPLE_RATE)
-DX_LIST = [float(MIC_POSITIONS[j,0] - MIC_POSITIONS[i,0]) for i,j in SRP_PAIRS]
-TAU_MAX = [dx / SOUND_SPEED * SAMPLE_RATE for dx in DX_LIST]   # samples
+# ── SRP 사전 계산 (spectrum.py 와 동일) ────────────────────────────────────────
+_N_FFT   = 1 << int(math.ceil(math.log2(2 * GCC_WIN - 1)))
+_FREQS   = np.fft.rfftfreq(_N_FFT, d=1.0 / SAMPLE_RATE)
+_ANGLES  = np.arange(-90, 91, 1.0)
 
-# 쌍별 주파수 마스크 — 하한: λ/8 기준, 상한: aliasing 한계
-FMASK_LIST = []
-F_HI_LIST  = []
-F_LO_LIST  = []
-for dx in DX_LIST:
-    f_lo = max(GCC_FREQ_ABS_MIN, SOUND_SPEED / (8 * abs(dx)))
-    f_hi = min(SOUND_SPEED / (2*abs(dx)) * ALIASING_MARGIN, SAMPLE_RATE/2 * ALIASING_MARGIN)
-    FMASK_LIST.append((FREQS >= f_lo) & (FREQS <= f_hi))
-    F_HI_LIST.append(f_hi)
-    F_LO_LIST.append(f_lo)
+_FMASK_LIST  = []
+_PHASES_LIST = []
+_F_HI_LIST   = []
+
+for _pi, _pj in SRP_PAIRS:
+    _dx      = float(MIC_POSITIONS[_pj, 0] - MIC_POSITIONS[_pi, 0])
+    _f_alias = SOUND_SPEED / (2.0 * abs(_dx))
+    _f_hi    = min(_f_alias * 0.95, SRP_F_HI)
+    _mask    = (_FREQS >= SRP_F_LO) & (_FREQS <= _f_hi)
+    _f_m     = _FREQS[_mask]
+    _taus    = (_dx / SOUND_SPEED) * np.sin(np.radians(_ANGLES))
+    _FMASK_LIST.append(_mask)
+    _PHASES_LIST.append(np.exp(2j * np.pi * _taus[:, np.newaxis] * _f_m[np.newaxis, :]))
+    _F_HI_LIST.append(_f_hi)
+
+
+def srp_phat(mics: list) -> np.ndarray:
+    """spectrum.py _srp_joint_scan_multi 와 동일한 SRP-PHAT."""
+    srp = np.zeros(HIST_BINS)
+    for k, (i, j) in enumerate(SRP_PAIRS):
+        x1 = mics[i] - float(np.mean(mics[i]))
+        x2 = mics[j] - float(np.mean(mics[j]))
+        X1 = np.fft.rfft(x1, n=_N_FFT)
+        X2 = np.fft.rfft(x2, n=_N_FFT)
+        G  = X1 * np.conj(X2)
+        G /= (np.abs(G) + 1e-8)
+        G_m = G[_FMASK_LIST[k]]
+        srp += np.real(_PHASES_LIST[k] @ G_m)
+    return srp
+
+
+def find_peak(srp: np.ndarray):
+    """포물선 보간으로 SRP 피크 각도 반환. (각도, SNR) 튜플."""
+    i   = int(np.argmax(srp))
+    snr = float(srp[i]) / (float(np.mean(srp)) + 1e-8)
+    frac = 0.0
+    if 0 < i < len(srp) - 1:
+        a, b, c = float(srp[i-1]), float(srp[i]), float(srp[i+1])
+        d = a - 2*b + c
+        if abs(d) > 1e-10:
+            frac = float(np.clip(0.5 * (a - c) / d, -0.5, 0.5))
+    deg = (i + frac) - 90.0
+    return deg, snr
+
 
 # ── USB ────────────────────────────────────────────────────────────────────────
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
@@ -55,7 +96,7 @@ for cfg in dev:
 try:
     dev.set_configuration()
 except usb.core.USBError:
-    pass  # 이미 커널이 구성한 경우 스킵
+    pass
 ep_in = [e for cfg in dev for intf in cfg for e in intf
          if usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN][0]
 
@@ -64,53 +105,62 @@ rings   = [np.zeros(GCC_WIN, dtype=np.float32) for _ in range(5)]
 filled  = 0
 pkt_ctr = 0
 
-def gcc_peak_tdoa(x1, x2, mask, tau_max):
-    """PHAT GCC 피크 TDOA (samples), 쌍별 주파수 마스크 사용."""
-    X1 = np.fft.rfft(x1 - x1.mean(), n=N_FFT)
-    X2 = np.fft.rfft(x2 - x2.mean(), n=N_FFT)
-    G  = X1 * np.conj(X2)
-    G_phat = np.zeros_like(G)
-    G_phat[mask] = G[mask] / (np.abs(G[mask]) + 1e-8)  # 마스크 밖은 0
-    gcc  = np.fft.irfft(G_phat, n=N_FFT)
-    lag  = int(math.ceil(tau_max * 1.5))
-    trimmed = np.concatenate([gcc[-lag:], gcc[:lag+1]])
-    lags    = np.arange(-lag, lag+1)
-    return float(lags[np.argmax(trimmed)])
-
 # ── 헤더 ──────────────────────────────────────────────────────────────────────
-flo_str = "/".join(f"{fl:.0f}" for fl in F_LO_LIST)
-fhi_str = "/".join(f"{fh:.0f}" for fh in F_HI_LIST)
-header = (f"{'RMS':>6}  [f_lo={flo_str} f_hi={fhi_str}]  "
-          + "  ".join(f"{n}(τ/τmax,°)" for n in PAIR_NAMES))
-print(header)
-print("-" * len(header))
+_fhi_str = "/".join(f"{f:.0f}" for f in _F_HI_LIST)
+print(f"SRP-PHAT  f_lo={SRP_F_LO:.0f}Hz  f_hi(쌍별)={_fhi_str}Hz")
+print(f"{'RMS':>6}  {'angle':>7}  {'SNR':>5}")
+print("-" * 28)
+
+rows = []
+t0   = time.time()
+if DURATION:
+    print(f"[{DURATION:.0f}초 수집 중...]", flush=True)
 
 try:
     while True:
+        if DURATION and (time.time() - t0) >= DURATION:
+            break
+
         raw = ep_in.read(USB_READ, timeout=200)
         s   = np.frombuffer(bytes(raw), dtype=np.int16).astype(np.float32)
         n   = len(s) // 5
+        if n == 0:
+            continue
+
         for ch in range(5):
             rings[ch] = np.roll(rings[ch], -n)
             rings[ch][-n:] = s[ch::5]
-        filled = min(filled + n, GCC_WIN)
+        filled  = min(filled + n, GCC_WIN)
         pkt_ctr += 1
 
         if filled < GCC_WIN or pkt_ctr < UPDATE_PACKETS:
             continue
         pkt_ctr = 0
 
-        rms = float(np.sqrt(np.mean(sum(rings[ch]**2 for ch in range(5))) / 5))
+        rms = math.sqrt(float(np.mean(sum(rings[ch]**2 for ch in range(5)))) / 5)
+        if rms < ENERGY_GATE:
+            print(f"{rms:6.1f}  {'(무음)':>7}", flush=True)
+            rows.append([f"{time.time()-t0:.3f}", f"{rms:.1f}", "", ""])
+            continue
 
-        cols = []
-        for k, (i, j) in enumerate(SRP_PAIRS):
-            tdoa = gcc_peak_tdoa(rings[i], rings[j], FMASK_LIST[k], TAU_MAX[k])
-            ratio = tdoa / TAU_MAX[k]
-            sin_v = float(np.clip(ratio, -1.0, 1.0))
-            deg   = math.degrees(math.asin(sin_v))
-            cols.append(f"  {ratio:+.2f},{deg:+5.1f}°")
-
-        print(f"{rms:6.1f}  {'  '.join(cols)}")
+        srp        = srp_phat(rings)
+        deg, snr   = find_peak(srp)
+        active     = "✓" if snr >= NEEDLE_SNR else "?"
+        print(f"{rms:6.1f}  {deg:+6.1f}°  {snr:5.2f} {active}", flush=True)
+        rows.append([f"{time.time()-t0:.3f}", f"{rms:.1f}", f"{deg:.2f}", f"{snr:.3f}"])
 
 except KeyboardInterrupt:
-    print("\n종료")
+    pass
+
+# ── 저장 ──────────────────────────────────────────────────────────────────────
+if rows:
+    outpath = OUTFILE if OUTFILE else (f"data/diag_{time.strftime('%H%M%S')}.csv" if DURATION else None)
+    if outpath:
+        os.makedirs(os.path.dirname(os.path.abspath(outpath)), exist_ok=True)
+        with open(outpath, "w") as f:
+            f.write("time_s,rms,srp_deg,snr\n")
+            for r in rows:
+                f.write(",".join(r) + "\n")
+        print(f"\n저장 완료: {outpath}  ({len(rows)}행)")
+    else:
+        print("\n종료")
