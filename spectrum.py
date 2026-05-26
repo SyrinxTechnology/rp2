@@ -25,11 +25,11 @@ MIC_POSITIONS = np.array([
     [ -15,  +16],  # Mic2  (-38.10, +40.64 mm)  Group A Right
     [   0,  +16],  # Mic3  (  0.00, +40.64 mm)  Group B Left   ← 기판1 중앙 원점
     [ +14,  +16],  # Mic4  (+35.56, +40.64 mm)  Group B Right
-    [ +52,  +16],  # Mic5  (+132.08,+40.64 mm)  Group C Left
+    [ +67,  +16],  # Mic5  (+170.18,+40.64 mm)  Group C Left
 ], dtype=float) * PITCH
 
-# Mic4-Mic5(97mm) 만 Mic5 쌍으로 사용: 97mm는 4kHz 그레이팅 로브가 -22°~-90° 범위
-# Mic2-Mic5(170mm), Mic3-Mic5(132mm)는 4kHz에서 로브가 0° 근처에 생겨 제외
+# MUSIC으로 전환했으므로 SRP 쌍은 단거리(3쌍)만 유지
+# Mic5 위치(+67 홀, 170mm): MUSIC 어퍼처 208mm (Mic2–Mic5)
 SRP_PAIRS = [(1, 2), (1, 3), (2, 3), (3, 4)]
 
 SOUND_SPEED = 343.0
@@ -53,18 +53,18 @@ MAX_TRACKS  = 1      # 동시 추적 음원 수
 
 # 주파수 마스크: 절대 하한/상한 + 쌍별 aliasing 상한 적용
 # 짧은 쌍(38mm): 300~4000Hz (aliasing 없음)
-# Mic5 쌍(96~170mm): 300~f_alias×0.95 (grating lobe 방지)
+# Mic5 쌍(224mm): SRP에서는 제외, MUSIC에서만 사용
 SRP_F_LO = 300.0   # Hz — 절대 하한
 SRP_F_HI = 4000.0  # Hz — 절대 상한 (짧은 쌍 기준)
 
 # ── MUSIC 파라미터 ─────────────────────────────────────────────────────────────
-# Mic2, Mic3, Mic4, Mic5 (인덱스 1-4): 모두 Y=+40.64mm, 어퍼처 170mm
+# Mic2, Mic3, Mic4, Mic5 (인덱스 1-4): 모두 Y=+40.64mm, 어퍼처 208mm
 # Mic1(인덱스 0)은 Y=-40.64mm로 다른 행이라 수평 1D DoA에서 제외
 MUSIC_MICS      = [1, 2, 3, 4]  # Mic2, Mic3, Mic4, Mic5
 MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
 MUSIC_F_LO      = 300.0         # Hz — 하한
 MUSIC_F_HI      = 4000.0        # Hz — 상한
-MUSIC_COV_ALPHA = 0.95          # EMA 감쇠 (τ ≈ 40ms @ 500Hz 업데이트)
+MUSIC_COV_ALPHA = 0.85          # EMA 감쇠 (τ ≈ 13ms @ 500Hz 업데이트)
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
@@ -517,6 +517,7 @@ class JointMapWidget(QWidget):
         # 감쇠 (매 패킷)
         self._joint_acc *= HIST_DECAY
         self._srp_acc   *= HIST_DECAY
+        self._music_acc *= HIST_DECAY   # 에너지 없을 때도 이전 방향 서서히 잊음
 
         # 계산 주기 제어
         self._hop_ctr += 1
@@ -536,7 +537,6 @@ class JointMapWidget(QWidget):
             self._srp_acc   += np.maximum(0.0, srp)
 
             # MUSIC 공분산 EMA 갱신
-            # X_all: (M, N_FFT//2+1) — MUSIC_MICS 채널 FFT
             X_all = np.array([
                 np.fft.rfft(self._rings[i] - float(np.mean(self._rings[i])),
                             n=_SRP_N_FFT)
@@ -547,11 +547,14 @@ class JointMapWidget(QWidget):
             self._R_music = (MUSIC_COV_ALPHA * self._R_music
                              + (1.0 - MUSIC_COV_ALPHA) * dR)
 
-            # MUSIC 의사스펙트럼 누적
+            # MUSIC 의사스펙트럼: max로 정규화 후 누적 (스케일 불변)
             music_spec = music_broadband(self._R_music)
-            self._music_acc = HIST_DECAY * self._music_acc + music_spec
+            spec_max = float(music_spec.max())
+            if spec_max > 1e-10:
+                music_spec /= spec_max   # [0, 1] 정규화
+            self._music_acc += music_spec  # 감쇠는 위 HIST_DECAY에서 처리
 
-        # 바늘: MUSIC 누적 피크 (SRP 대신)
+        # 바늘: MUSIC 누적 피크
         peaks = _find_peaks_srp(self._music_acc, n_peaks=1)
         if peaks:
             b, h = peaks[0]
@@ -784,6 +787,9 @@ class AngleTimeWidget(QWidget):
         dR = Xf[:, :, np.newaxis] * np.conj(Xf[:, np.newaxis, :])
         self._R_atw = MUSIC_COV_ALPHA * self._R_atw + (1.0 - MUSIC_COV_ALPHA) * dR
         spec = music_broadband(self._R_atw)
+        spec_max = float(spec.max())
+        if spec_max > 1e-10:
+            spec /= spec_max  # [0, 1] 정규화
         self._buf = np.roll(self._buf, -1, axis=1)
         self._buf[:, -1] = spec.astype(np.float32)
 
@@ -880,7 +886,7 @@ class AudioReader(QThread):
                     samples[1::5],  # Mic2  (-38.10, +40.64 mm)  Group A Right
                     samples[2::5],  # Mic3  (  0.00, +40.64 mm)  Group B Left
                     samples[3::5],  # Mic4  (+35.56, +40.64 mm)  Group B Right
-                    samples[4::5],  # Mic5  (+259.08,+40.64 mm)  Group C Left
+                    samples[4::5],  # Mic5  (+170.18,+40.64 mm)  Group C Left
                 ))
             except Exception:
                 pass
@@ -899,7 +905,7 @@ class MainWindow(QMainWindow):
         self.spec_2 = SpectrumWidget("Mic2 (-38,+41mm) GrpA-R")
         self.spec_3 = SpectrumWidget("Mic3 (  0,+41mm) GrpB-L [origin]")
         self.spec_4 = SpectrumWidget("Mic4 (+36,+41mm) GrpB-R")
-        self.spec_5 = SpectrumWidget("Mic5 (+259,+41mm) GrpC-L")
+        self.spec_5 = SpectrumWidget("Mic5 (+170,+41mm) GrpC-L")
         self.doa    = JointMapWidget()
 
         # 스펙트럼 2×2 그리드 + Mic5 단독 행

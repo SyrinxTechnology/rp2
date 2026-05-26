@@ -21,7 +21,7 @@ SAMPLE_RATE      = 16000
 BUF_SAMPLES      = 16
 USB_READ         = BUF_SAMPLES * 5 * 2
 PITCH            = 0.00254
-MIC_POSITIONS    = np.array([[-15,-16],[-15,+16],[0,+16],[+14,+16],[+52,+16]], dtype=float) * PITCH
+MIC_POSITIONS    = np.array([[-15,-16],[-15,+16],[0,+16],[+14,+16],[+67,+16]], dtype=float) * PITCH
 # Mic4-Mic5(97mm) 만 Mic5 쌍으로 사용: 97mm는 4kHz 그레이팅 로브가 -22°~-90° 범위
 # Mic2-Mic5(170mm), Mic3-Mic5(132mm)는 4kHz에서 로브가 0° 근처에 생겨 제외
 SRP_PAIRS        = [(1,2),(1,3),(2,3),(3,4)]
