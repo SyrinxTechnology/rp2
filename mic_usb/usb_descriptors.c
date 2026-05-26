@@ -24,8 +24,8 @@ uint8_t const *tud_descriptor_device_cb(void) {
 // ── Configuration descriptor ─────────────────────────────────────────────────
 //
 // Interface 0: Vendor Specific (Class=0xFF, SubClass=0x02, Protocol=0x00)
-//   EP 0x81: ISO IN, wMaxPacketSize=128, bInterval=1
-//            128 = 16000 Hz × 4 ch × 2 bytes / 1000 frames/s
+//   EP 0x81: ISO IN, wMaxPacketSize=160, bInterval=1
+//            160 = 16000 Hz × 5 ch × 2 bytes / 1000 frames/s
 //
 #define EPNUM_ISO_IN   0x81
 
@@ -53,7 +53,7 @@ uint8_t const desc_configuration[] = {
     TUSB_DESC_ENDPOINT,             // bDescriptorType
     EPNUM_ISO_IN,                   // bEndpointAddress   = 0x81
     0x01,                           // bmAttributes: ISO, No Sync, Data
-    U16_TO_U8S_LE(128),             // wMaxPacketSize = 128 (4ch × 16 × 2)
+    U16_TO_U8S_LE(160),             // wMaxPacketSize = 160 (5ch × 16 × 2)
     1,                              // bInterval: every 1 frame (1 ms, Full Speed)
 };
 

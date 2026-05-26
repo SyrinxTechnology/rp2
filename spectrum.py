@@ -15,20 +15,23 @@ from PyQt5.QtGui import (QPainter, QColor, QPen, QFont,
 SAMPLE_RATE  = 16000
 FFT_SIZE     = 1024
 BUF_SAMPLES  = 16           # ISO 펌웨어 버퍼 크기 (1ms @ 16kHz)
-USB_READ     = BUF_SAMPLES * 4 * 2   # 128 bytes (4ch × 2 bytes × 16 samples)
+USB_READ     = BUF_SAMPLES * 5 * 2   # 160 bytes (5ch × 2 bytes × 16 samples)
 
 # ── 마이크 배열 기하 ────────────────────────────────────────────────────────────
 # 좌표 단위: 빵판 1칸 = 2.54 mm
 PITCH         = 0.00254
 MIC_POSITIONS = np.array([
-    [ 0,  -32],  # Mic1  (    0, -81.28 mm)  Group A Left
-    [ 0,    0],  # Mic2  (    0,   0.00 mm)  Group A Right
-    [15,    0],  # Mic3  (+38.10,  0.00 mm)  Group B Left
-    [29,    0],  # Mic4  (+73.66,  0.00 mm)  Group B Right
+    [ -15,  -16],  # Mic1  (-38.10, -40.64 mm)  Group A Left
+    [ -15,  +16],  # Mic2  (-38.10, +40.64 mm)  Group A Right
+    [   0,  +16],  # Mic3  (  0.00, +40.64 mm)  Group B Left   ← 기판1 중앙 원점
+    [ +14,  +16],  # Mic4  (+35.56, +40.64 mm)  Group B Right
+    [+102,  +16],  # Mic5  (+259.08,+40.64 mm)  Group C Left
 ], dtype=float) * PITCH
 
-# SRP에 사용할 수평(X축) 마이크 쌍 — Mic2·3·4 선형 배열 (0-indexed)
-SRP_PAIRS = [(1, 2), (1, 3), (2, 3)]  # Mic2-Mic3, Mic2-Mic4, Mic3-Mic4
+# SRP에 사용할 수평(X축) 마이크 쌍 (0-indexed)
+# Mic2·3·4: 중고역(600Hz~), Mic5 쌍: 저역(~144-729Hz) 커버
+SRP_PAIRS = [(1, 2), (1, 3), (2, 3),   # Mic2-Mic3, Mic2-Mic4, Mic3-Mic4
+             (1, 4), (2, 4), (3, 4)]   # Mic2-Mic5, Mic3-Mic5, Mic4-Mic5
 
 SOUND_SPEED = 343.0
 
@@ -50,9 +53,12 @@ GCC_HOP     = 2      # 매 2 패킷(2 ms)마다 GCC 계산 → 500 Hz 업데이�
 MAX_TRACKS  = 1      # 동시 추적 음원 수
 
 # 공간 앨리어싱 방지 주파수 마스크
-# f_alias = c / (2·Δx_max) = 343 / (2 × 0.07366) ≈ 2329 Hz
-GCC_FREQ_LOW     = 600.0  # Hz — d_max=λ/8 기준(582 Hz) 이상, 공간분해능 유효 구간
-ALIASING_MARGIN  = 0.95  # 쌍별 f_alias 대비 마진 (각 쌍 상한 = f_alias × margin)
+# 쌍별 하한: f_lo_k = max(GCC_FREQ_ABS_MIN, c / (8·|Δx_k|))  ← λ/8 기준
+# 쌍별 상한: f_hi_k = min(c / (2·|Δx_k|) · ALIASING_MARGIN, Nyquist)
+# 짧은 베이스라인(Mic2-Mic4 등): 하한 ~582Hz,  상한 ~2328Hz
+# 긴  베이스라인(Mic2-Mic5 등): 하한 ~144Hz,  상한 ~548Hz  ← 저대역 커버
+GCC_FREQ_ABS_MIN = 100.0  # Hz — 절대 하한 (구조 공진 등 제거)
+ALIASING_MARGIN  = 0.95   # 쌍별 f_alias 대비 마진 (각 쌍 상한 = f_alias × margin)
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
@@ -86,7 +92,8 @@ for _pi, _pj in SRP_PAIRS:
     _dx      = float(MIC_POSITIONS[_pj, 0] - MIC_POSITIONS[_pi, 0])
     _f_alias = SOUND_SPEED / (2 * abs(_dx))
     _f_hi_k  = min(_f_alias * ALIASING_MARGIN, SAMPLE_RATE / 2 * ALIASING_MARGIN)
-    _mask_k  = (_SRP_FREQS >= GCC_FREQ_LOW) & (_SRP_FREQS <= _f_hi_k)
+    _f_lo_k  = max(GCC_FREQ_ABS_MIN, SOUND_SPEED / (8 * abs(_dx)))   # λ/8 기준
+    _mask_k  = (_SRP_FREQS >= _f_lo_k) & (_SRP_FREQS <= _f_hi_k)
     _f_m_k   = _SRP_FREQS[_mask_k]
     _taus    = (_dx / SOUND_SPEED) * np.sin(np.radians(_SRP_ANGLES))
     _SRP_FMASK_LIST.append(_mask_k)
@@ -109,7 +116,14 @@ _SRP_PAIR_SUBMASK_LIST: list = [_mask_k[_SRP_MASK] for _mask_k in _SRP_FMASK_LIS
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
 if dev is None:
     print("USB 장치 없음"); sys.exit(1)
-dev.set_configuration()
+for cfg in dev:
+    for intf in cfg:
+        try: dev.detach_kernel_driver(intf.bInterfaceNumber)
+        except Exception: pass
+try:
+    dev.set_configuration()
+except usb.core.USBError:
+    pass  # 이미 커널이 구성한 경우 스킵
 ep_in = [e for cfg in dev for intf in cfg for e in intf
          if usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN][0]
 
@@ -474,7 +488,7 @@ class JointMapWidget(QWidget):
     주파수-각도 공동 coherence 히트맵.
 
     X축: 각도 −81° ~ +81°  (181 빈)
-    Y축: 주파수 GCC_FREQ_LOW ~ GCC_FREQ_HIGH  (~132 빈)
+    Y축: 주파수 (쌍별 λ/8 하한) ~ (쌍별 앨리어싱 상한)
     색상: joint[k,i] = Re{ G_PHAT(f_k) · e^(j·2π·f_k·τ(θ_i)) }
 
     음원이 θ_d 방향에 있으면 해당 열(角度 column)이 전체 주파수에 걸쳐 밝아짐.
@@ -485,7 +499,7 @@ class JointMapWidget(QWidget):
         super().__init__()
         self.setMinimumSize(900, 230)
 
-        self._rings   = [np.zeros(GCC_WIN, dtype=np.float32) for _ in range(4)]
+        self._rings   = [np.zeros(GCC_WIN, dtype=np.float32) for _ in range(5)]
         self._filled  = 0
         self._hop_ctr = 0
 
@@ -503,12 +517,12 @@ class JointMapWidget(QWidget):
         self._gxy_list = [np.zeros(int(m.sum()), dtype=np.complex128)   for m in _SRP_FMASK_LIST]
 
     def push_samples(self, mics: tuple):
-        """mics: (mic1, mic2, mic3, mic4) 채널별 샘플 배열."""
+        """mics: (mic1, mic2, mic3, mic4, mic5) 채널별 샘플 배열."""
         n = len(mics[0])
         if n == 0:
             return
 
-        for ch in range(4):
+        for ch in range(5):
             self._rings[ch] = np.roll(self._rings[ch], -n)
             self._rings[ch][-n:] = mics[ch]
         self._filled = min(self._filled + n, GCC_WIN)
@@ -526,9 +540,9 @@ class JointMapWidget(QWidget):
             return
         self._hop_ctr = 0
 
-        # 에너지 게이팅 (4채널 평균 RMS)
+        # 에너지 게이팅 (5채널 평균 RMS)
         rms = math.sqrt(
-            float(np.mean(sum(self._rings[ch]**2 for ch in range(4)))) / 4
+            float(np.mean(sum(self._rings[ch]**2 for ch in range(5)))) / 5
         )
         self._rms_ema = 0.9 * self._rms_ema + 0.1 * rms   # τ ≈ 40ms
 
@@ -724,7 +738,9 @@ class JointMapWidget(QWidget):
         p.setPen(QPen(QColor(110, 110, 150), 1))
         _dx_str  = "/".join(f"{dx*1000:.0f}" for dx in _SRP_DX_LIST)
         _fhi_str = "/".join(f"{fh:.0f}" for fh in _SRP_F_HI_LIST)
-        info = (f"Freq-Angle Coherence  |  {GCC_FREQ_LOW:.0f}–[{_fhi_str}] Hz  |  "
+        _flo_str = "/".join(f"{float(_SRP_FREQS[m][0]):.0f}" if m.any() else "—"
+                            for m in _SRP_FMASK_LIST)
+        info = (f"Freq-Angle Coherence  |  [{_flo_str}]–[{_fhi_str}] Hz  |  "
                 f"lim=±{ANGLE_LIMIT:.0f}°  snr≥{NEEDLE_SNR}  Δx=[{_dx_str}]mm")
         fm2 = p.fontMetrics()
         p.drawText(w // 2 - fm2.horizontalAdvance(info) // 2, h - 6, info)
@@ -757,7 +773,7 @@ class AngleTimeWidget(QWidget):
         self._needle_active = active
 
     def push_samples(self, mics: tuple):
-        """mics: (mic1, mic2, mic3, mic4) 채널별 샘플 배열."""
+        """mics: (mic1, mic2, mic3, mic4, mic5) 채널별 샘플 배열."""
         self._ctr += 1
         if self._ctr < _ATW_HOP:
             return
@@ -853,12 +869,13 @@ class AudioReader(QThread):
             try:
                 raw     = bytes(ep_in.read(USB_READ, timeout=200))
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
-                # 4채널 인터리브: [Mic1, Mic2, Mic3, Mic4, Mic1, Mic2, ...]
+                # 5채널 인터리브: [Mic1, Mic2, Mic3, Mic4, Mic5, Mic1, ...]
                 self.q.put((
-                    samples[0::4],  # Mic1  (0, -81.28 mm)  Group A Left
-                    samples[1::4],  # Mic2  (0,   0.00 mm)  Group A Right
-                    samples[2::4],  # Mic3  (+38.10 mm, 0)  Group B Left
-                    samples[3::4],  # Mic4  (+73.66 mm, 0)  Group B Right
+                    samples[0::5],  # Mic1  (-38.10, -40.64 mm)  Group A Left
+                    samples[1::5],  # Mic2  (-38.10, +40.64 mm)  Group A Right
+                    samples[2::5],  # Mic3  (  0.00, +40.64 mm)  Group B Left
+                    samples[3::5],  # Mic4  (+35.56, +40.64 mm)  Group B Right
+                    samples[4::5],  # Mic5  (+259.08,+40.64 mm)  Group C Left
                 ))
             except Exception:
                 pass
@@ -870,16 +887,17 @@ class MainWindow(QMainWindow):
     def __init__(self, q: queue.Queue):
         super().__init__()
         self.q = q
-        self.setWindowTitle("RP2040 INMP441 ×4  |  2 I2S Groups  |  Freq-Angle Coherence  |  16kHz")
+        self.setWindowTitle("RP2040 INMP441 ×5  |  3 I2S Groups  |  Freq-Angle Coherence  |  16kHz")
         self.setStyleSheet("background-color: #12121c;")
 
-        self.spec_1 = SpectrumWidget("Mic1 (0,-81mm) GrpA-L")
-        self.spec_2 = SpectrumWidget("Mic2 (0,   0)  GrpA-R")
-        self.spec_3 = SpectrumWidget("Mic3 (+38mm,0) GrpB-L")
-        self.spec_4 = SpectrumWidget("Mic4 (+74mm,0) GrpB-R")
+        self.spec_1 = SpectrumWidget("Mic1 (-38,-41mm) GrpA-L")
+        self.spec_2 = SpectrumWidget("Mic2 (-38,+41mm) GrpA-R")
+        self.spec_3 = SpectrumWidget("Mic3 (  0,+41mm) GrpB-L [origin]")
+        self.spec_4 = SpectrumWidget("Mic4 (+36,+41mm) GrpB-R")
+        self.spec_5 = SpectrumWidget("Mic5 (+259,+41mm) GrpC-L")
         self.doa    = JointMapWidget()
 
-        # 스펙트럼 2×2 그리드
+        # 스펙트럼 2×2 그리드 + Mic5 단독 행
         spec_top = QWidget()
         hl_top = QHBoxLayout(spec_top)
         hl_top.setContentsMargins(0, 0, 0, 0)
@@ -887,22 +905,30 @@ class MainWindow(QMainWindow):
         hl_top.addWidget(self.spec_1, stretch=1)
         hl_top.addWidget(self.spec_2, stretch=1)
 
+        spec_mid = QWidget()
+        hl_mid = QHBoxLayout(spec_mid)
+        hl_mid.setContentsMargins(0, 0, 0, 0)
+        hl_mid.setSpacing(2)
+        hl_mid.addWidget(self.spec_3, stretch=1)
+        hl_mid.addWidget(self.spec_4, stretch=1)
+
         spec_bot = QWidget()
         hl_bot = QHBoxLayout(spec_bot)
         hl_bot.setContentsMargins(0, 0, 0, 0)
         hl_bot.setSpacing(2)
-        hl_bot.addWidget(self.spec_3, stretch=1)
-        hl_bot.addWidget(self.spec_4, stretch=1)
+        hl_bot.addWidget(self.spec_5, stretch=1)
+        hl_bot.addWidget(QWidget(), stretch=1)   # 빈 자리 — Mic5를 절반 너비로 고정
 
         container = QWidget()
         vl = QVBoxLayout(container)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(2)
         vl.addWidget(spec_top, stretch=2)
+        vl.addWidget(spec_mid, stretch=2)
         vl.addWidget(spec_bot, stretch=2)
         vl.addWidget(self.doa, stretch=5)
         self.setCentralWidget(container)
-        self.resize(900, 960)
+        self.resize(900, 1080)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_frame)
@@ -911,11 +937,12 @@ class MainWindow(QMainWindow):
     def update_frame(self):
         updated = False
         while not self.q.empty():
-            mics = self.q.get_nowait()   # (mic1, mic2, mic3, mic4)
+            mics = self.q.get_nowait()   # (mic1, mic2, mic3, mic4, mic5)
             self.spec_1.push_samples(mics[0])
             self.spec_2.push_samples(mics[1])
             self.spec_3.push_samples(mics[2])
             self.spec_4.push_samples(mics[3])
+            self.spec_5.push_samples(mics[4])
             self.doa.push_samples(mics)
             updated = True
         if updated:
@@ -923,6 +950,7 @@ class MainWindow(QMainWindow):
             self.spec_2.update()
             self.spec_3.update()
             self.spec_4.update()
+            self.spec_5.update()
             self.doa.update()
 
 
