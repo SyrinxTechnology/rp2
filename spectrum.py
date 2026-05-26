@@ -28,7 +28,7 @@ MIC_POSITIONS = np.array([
     [ +67,  +16],  # Mic5  (+170.18,+40.64 mm)  Group C Left
 ], dtype=float) * PITCH
 
-# MUSIC으로 전환했으므로 SRP 쌍은 단거리(3쌍)만 유지
+# SRP 쌍: 단거리 3쌍(Mic2-Mic3, Mic2-Mic4, Mic3-Mic4) + 장거리 1쌍(Mic4-Mic5), 총 4쌍
 # Mic5 위치(+67 홀, 170mm): MUSIC 어퍼처 208mm (Mic2–Mic5)
 SRP_PAIRS = [(1, 2), (1, 3), (2, 3), (3, 4)]
 
@@ -38,8 +38,8 @@ SOUND_SPEED = 343.0
 _SRP_MAX_DX = max(
     abs(float(MIC_POSITIONS[j, 0] - MIC_POSITIONS[i, 0]))
     for i, j in SRP_PAIRS
-)   # Mic2–Mic4 = 73.66 mm
-MAX_LAG     = int(math.ceil(_SRP_MAX_DX / SOUND_SPEED * SAMPLE_RATE))  # ≈ 11
+)   # Mic4–Mic5 = 134.62 mm
+MAX_LAG     = int(math.ceil(_SRP_MAX_DX / SOUND_SPEED * SAMPLE_RATE))  # ≈ 7
 
 # 물리적 탐지각 한계
 # τ_max = Δx_max/c × fs  → ±90° 이론 최대
@@ -58,12 +58,18 @@ SRP_F_LO = 300.0   # Hz — 절대 하한
 SRP_F_HI = 4000.0  # Hz — 절대 상한 (짧은 쌍 기준)
 
 # ── MUSIC 파라미터 ─────────────────────────────────────────────────────────────
-# Mic2, Mic3, Mic4, Mic5 (인덱스 1-4): 모두 Y=+40.64mm, 어퍼처 208mm
-# Mic1(인덱스 0)은 Y=-40.64mm로 다른 행이라 수평 1D DoA에서 제외
-MUSIC_MICS      = [1, 2, 3, 4]  # Mic2, Mic3, Mic4, Mic5
+# Mic2, Mic3, Mic4 (인덱스 1-3): 모두 Y=+40.64mm, 어퍼처 73.66mm
+# Mic1: Y=-40.64mm 별도 행 → 수평 1D DoA에서 제외
+# Mic5: 포함 시 Mic2-Mic5 간격 208mm → f_alias=824Hz (전 대역의 86% 앨리어싱)
+#        제외 후 최대 간격 Mic2-Mic4=73.7mm → f_alias=2328Hz (상한 이하 전 구간 클린)
+#
+# 유효 분해능(f_hi × D):
+#   Mic5 포함: 824Hz × 208mm = 171,392  (앨리어싱 한계에서 막힘)
+#   Mic5 제외: 2200Hz × 73.7mm = 162,052  (동등, 앨리어싱 없음)
+MUSIC_MICS      = [1, 2, 3]     # Mic2, Mic3, Mic4
 MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
 MUSIC_F_LO      = 300.0         # Hz — 하한
-MUSIC_F_HI      = 4000.0        # Hz — 상한
+MUSIC_F_HI      = 2200.0        # Hz — Mic2-Mic4 앨리어싱 한계(2328Hz)의 5% 마진
 MUSIC_COV_ALPHA = 0.85          # EMA 감쇠 (τ ≈ 13ms @ 500Hz 업데이트)
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
@@ -117,20 +123,40 @@ _SRP_F_M = _SRP_FREQS[_SRP_MASK]   # 표시용 주파수 빈
 _SRP_PAIR_SUBMASK_LIST: list = [_mask_k[_SRP_MASK] for _mask_k in _SRP_FMASK_LIST]
 
 # ── MUSIC 사전 계산 ────────────────────────────────────────────────────────────
-_MU_FMASK  = (_SRP_FREQS >= MUSIC_F_LO) & (_SRP_FREQS <= MUSIC_F_HI)
-_MU_FVEC   = _SRP_FREQS[_MU_FMASK]                      # (N_F,)
+# 주파수 서브샘플링: 매 _MU_FREQ_STRIDE 번째 빈만 사용.
+# N_F: 237(stride=1) → 79(stride=3).  DoA 피크 위치는 주파수 합산 후 불변.
+_MU_FREQ_STRIDE = 3
+
+_base_idx  = np.where((_SRP_FREQS >= MUSIC_F_LO) & (_SRP_FREQS <= MUSIC_F_HI))[0]
+_MU_FMASK  = np.zeros(len(_SRP_FREQS), dtype=bool)
+_MU_FMASK[_base_idx[::_MU_FREQ_STRIDE]] = True
+
+_MU_FVEC   = _SRP_FREQS[_MU_FMASK]                      # (N_F,)  N_F ≈ 79
 _MU_NF     = int(_MU_FMASK.sum())
 _MU_M      = len(MUSIC_MICS)
 _MU_X      = np.array([MIC_POSITIONS[m, 0] for m in MUSIC_MICS])  # (M,) 단위: m
 
 # 조향벡터 배치: _MU_A[f, m, θ] = exp(j·2π·f·x_m·sin(θ)/c)
-# shape: (N_F, M, 181)
+# shape: (N_F, M, 181), complex64 — 메모리 절반 + matmul 대역폭 절감
 _MU_A = np.exp(
     2j * np.pi
     * _MU_FVEC[:, np.newaxis, np.newaxis]                 # (N_F, 1, 1)
     * (_MU_X[np.newaxis, :, np.newaxis] / SOUND_SPEED)    # (1, M, 1)
     * np.sin(np.radians(_SRP_ANGLES))[np.newaxis, np.newaxis, :]  # (1, 1, 181)
-)
+).astype(np.complex64)
+
+# ── Elevation (앙각) 사전 계산 ────────────────────────────────────────────────
+# Mic1(idx 0, Y=-40.64mm) - Mic2(idx 1, Y=+40.64mm): 수직 쌍, 동일 X=-38.1mm
+# dy=81.28mm, f_alias=343/(2×0.08128)=2110Hz → 95% 마진 적용
+EL_DY      = abs(float(MIC_POSITIONS[1, 1] - MIC_POSITIONS[0, 1]))  # 0.08128 m
+EL_F_HI    = SOUND_SPEED / (2.0 * EL_DY) * 0.95                     # ≈ 2005 Hz
+_EL_FMASK  = (_SRP_FREQS >= SRP_F_LO) & (_SRP_FREQS <= EL_F_HI)
+_EL_F_M    = _SRP_FREQS[_EL_FMASK]                                  # (N_el,)
+_EL_ANGLES = np.arange(-90, 91, 1.0)                                 # 181 빈
+_EL_TAUS   = (EL_DY / SOUND_SPEED) * np.sin(np.radians(_EL_ANGLES)) # (181,)
+_EL_PHASES = np.exp(
+    2j * np.pi * _EL_TAUS[:, np.newaxis] * _EL_F_M[np.newaxis, :]
+)  # (181, N_el)
 
 # ── USB 연결 ──────────────────────────────────────────────────────────────────
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
@@ -149,28 +175,6 @@ ep_in = [e for cfg in dev for intf in cfg for e in intf
 
 
 # ── SRP-PHAT 코어 ─────────────────────────────────────────────────────────────
-
-def _srp_phat_scan_multi(mics: list) -> np.ndarray:
-    """멀티페어 SRP-PHAT: SRP_PAIRS 모든 쌍의 합산.
-
-    srp(θ) = Σ_k Re{ Σ_ω  G_PHAT_k(ω) · e^(j·2π·f·τ_k(θ)) }
-
-    - τ_k(θ) = Δx_k · sin(θ) / c  (쌍별 X방향 베이스라인)
-    - 쌍별 _SRP_PHASES_LIST[k] 사전 계산 행렬 사용
-    - mics: 4채널 신호 리스트 [mic1, mic2, mic3, mic4]
-    """
-    srp = np.zeros(HIST_BINS)
-    for k, (i, j) in enumerate(SRP_PAIRS):
-        x1 = mics[i] - float(np.mean(mics[i]))
-        x2 = mics[j] - float(np.mean(mics[j]))
-        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
-        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
-        G  = X1 * np.conj(X2)
-        G /= (np.abs(G) + 1e-8)
-        G_m = G[_SRP_FMASK_LIST[k]]           # 쌍별 활성 주파수만 선택
-        srp += np.real(_SRP_PHASES_LIST[k] @ G_m)
-    return srp
-
 
 def _find_peaks_srp(srp: np.ndarray, n_peaks: int = 1, min_sep: int = 15) -> list:
     """SRP 배열(181개 빈)에서 상위 n_peaks 피크.
@@ -215,16 +219,30 @@ def music_broadband(R: np.ndarray) -> np.ndarray:
     (181,) float64
         각도 빈 −90°…+90° 에 대한 MUSIC 의사스펙트럼.
         값이 클수록 해당 방향에 음원이 있을 가능성이 높음.
+
+    Notes
+    -----
+    신호 부공간 동등 변환:
+        a^H E_N E_N^H a  =  ||a||^2 - ||E_S^H a||^2  =  M - ||E_S^H a||^2
+    조향벡터 원소 크기가 1이므로 ||a||^2 = M (항등식).
+    노이즈 벡터 M-K=3개 대신 신호 벡터 K=1개만 계산하므로
+    핵심 matmul 연산량이 (M-K)/K = 3× 감소.
     """
     K = MUSIC_N_SRC
-    # 배치 고유값 분해: np.linalg.eigh는 Hermitian 행렬 전용, 오름차순 반환
-    _, V = np.linalg.eigh(R)                            # V: (N_F, M, M)
-    E_N  = V[:, :, :_MU_M - K]                          # 잡음 부공간 (N_F, M, M-K)
-    # E_N^H @ a: (N_F, M-K, M) @ (N_F, M, 181) → (N_F, M-K, 181)
-    EN_H = np.conj(E_N).transpose(0, 2, 1)              # (N_F, M-K, M)
-    proj = EN_H @ _MU_A                                  # (N_F, M-K, 181)
-    denom = np.sum(np.abs(proj) ** 2, axis=1)            # (N_F, 181)
-    return (1.0 / (denom + 1e-10)).sum(axis=0)           # (181,)
+    # 배치 고유값 분해: eigh는 Hermitian 전용, 열이 오름차순 고유값에 대응
+    _, V = np.linalg.eigh(R)                             # V: (N_F, M, M)
+
+    # 신호 부공간: 마지막 K열 (최대 고유값)
+    E_S  = V[:, :, _MU_M - K:].astype(np.complex64)     # (N_F, M, K)  complex64
+    ES_H = np.conj(E_S).transpose(0, 2, 1)               # (N_F, K, M)
+
+    # (N_F, K, M) @ (N_F, M, 181) → (N_F, K, 181),  전부 complex64
+    proj_s  = ES_H @ _MU_A                               # (N_F, K, 181)
+    sig_pow = np.sum(np.abs(proj_s) ** 2, axis=1)        # (N_F, 181)  float32
+
+    # noise power = M - signal power (수치 오차로 음수 방지)
+    denom = np.maximum(0.0, _MU_M - sig_pow)             # (N_F, 181)
+    return (1.0 / (denom + 1e-10)).sum(axis=0)           # (181,)  float64
 
 
 def _srp_joint_scan_multi(mics: list):
@@ -356,115 +374,6 @@ class SpectrumWidget(QWidget):
         p.drawText(mx + 6, my + 12, f"{self.label}  Peak: {float(np.max(self.mag_db)):.1f} dBFS")
 
 
-# ── WaveformWidget ─────────────────────────────────────────────────────────────
-
-WAVE_DISP    = int(SAMPLE_RATE * 0.05)
-WAVE_BUF     = WAVE_DISP * 4
-WAVE_HOLDOFF = int(SAMPLE_RATE * 0.20)
-
-
-class WaveformWidget(QWidget):
-    def __init__(self, label: str):
-        super().__init__()
-        self.label    = label
-        self.setMinimumSize(440, 130)
-        self.ring     = np.zeros(WAVE_BUF, dtype=np.float32)
-        self.snapshot = np.zeros(WAVE_DISP, dtype=np.float32)
-        self._holdoff = 0
-
-        self.bg     = QColor(18, 18, 28)
-        self.grid_c = QColor(50, 50, 70)
-        self.wave_c = QColor(0, 220, 180)
-        self.zero_c = QColor(80, 80, 100)
-        self.trig_c = QColor(255, 200, 0)
-
-    def push_samples(self, samples: np.ndarray):
-        n = len(samples)
-        if n == 0:
-            return
-        self.ring = np.roll(self.ring, -n)
-        self.ring[-n:] = samples
-
-        self._holdoff -= n
-        if self._holdoff > 0:
-            return
-
-        search    = self.ring[-(WAVE_DISP * 2):-WAVE_DISP]
-        threshold = max(float(np.std(self.ring)) * 0.15, 30.0)
-        trig_idx  = None
-        for i in range(1, len(search)):
-            if search[i - 1] < -threshold and search[i] >= -threshold:
-                trig_idx = i
-                break
-
-        if trig_idx is not None:
-            start = len(self.ring) - (WAVE_DISP * 2) + trig_idx
-            end   = start + WAVE_DISP
-            if end <= len(self.ring):
-                self.snapshot = self.ring[start:end].copy()
-                self._holdoff = WAVE_HOLDOFF
-        else:
-            self.snapshot = self.ring[-WAVE_DISP:].copy()
-            self._holdoff = WAVE_HOLDOFF
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        try:
-            self._paint(p)
-        finally:
-            p.end()
-
-    def _paint(self, p):
-        p.setRenderHint(QPainter.Antialiasing, False)
-        w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, self.bg)
-
-        mx, my, mb = 46, 6, 18
-        pw = w - mx - 4
-        ph = h - my - mb
-        amp_max = 32768.0
-        disp_ms = WAVE_DISP * 1000 // SAMPLE_RATE
-
-        p.setFont(QFont("Monospace", 7))
-        for val, lbl in [(32768, "+32k"), (0, "   0"), (-32768, "-32k")]:
-            y = my + int((1.0 - (val + amp_max) / (2 * amp_max)) * ph)
-            p.setPen(QPen(self.zero_c if val == 0 else self.grid_c, 1))
-            p.drawLine(mx, y, mx + pw, y)
-            p.setPen(QPen(QColor(160, 160, 180), 1))
-            p.drawText(2, y + 4, lbl)
-
-        for i in range(5):
-            ms = i * disp_ms // 4
-            x  = mx + int(i / 4 * pw)
-            p.setPen(QPen(self.grid_c, 1))
-            p.drawLine(x, my, x, my + ph)
-            p.setPen(QPen(QColor(160, 160, 180), 1))
-            p.drawText(x - 6, h - 2, f"{ms}ms")
-
-        p.setPen(QPen(self.trig_c, 1, Qt.DashLine))
-        p.drawLine(mx, my + ph // 2, mx + 10, my + ph // 2)
-
-        n = len(self.snapshot)
-        if n == 0:
-            return
-        p.setPen(QPen(self.wave_c, 1))
-        prev_x = prev_y = None
-        step = max(1, n // pw)
-        for i in range(0, n, step):
-            x = mx + int(i / n * pw)
-            y = my + int((1.0 - (float(self.snapshot[i]) + amp_max) / (2 * amp_max)) * ph)
-            y = max(my, min(my + ph, y))
-            if prev_x is not None:
-                p.drawLine(prev_x, prev_y, x, y)
-            prev_x, prev_y = x, y
-
-        rms = float(np.sqrt(np.mean(self.snapshot ** 2)))
-        db  = 20 * np.log10(max(rms, 1) / 32768.0)
-        p.setPen(QPen(QColor(255, 255, 100), 1))
-        p.setFont(QFont("Monospace", 8))
-        p.drawText(mx + 4, my + 11, f"{self.label}  {rms:.0f} / {db:.1f}dBFS")
-
-
 # ── JointMapWidget ─────────────────────────────────────────────────────────────
 
 class JointMapWidget(QWidget):
@@ -500,6 +409,10 @@ class JointMapWidget(QWidget):
         self._needle_active = False
         self._rms_ema: float = 0.0
 
+        self._el_acc    = np.zeros(HIST_BINS, dtype=np.float32)
+        self._el_deg    = 0.0
+        self._el_active = False
+
     def push_samples(self, mics: tuple):
         """mics: (mic1, mic2, mic3, mic4, mic5) 채널별 샘플 배열."""
         n = len(mics[0])
@@ -518,6 +431,7 @@ class JointMapWidget(QWidget):
         self._joint_acc *= HIST_DECAY
         self._srp_acc   *= HIST_DECAY
         self._music_acc *= HIST_DECAY   # 에너지 없을 때도 이전 방향 서서히 잊음
+        self._el_acc    *= HIST_DECAY
 
         # 계산 주기 제어
         self._hop_ctr += 1
@@ -554,7 +468,17 @@ class JointMapWidget(QWidget):
                 music_spec /= spec_max   # [0, 1] 정규화
             self._music_acc += music_spec  # 감쇠는 위 HIST_DECAY에서 처리
 
-        # 바늘: MUSIC 누적 피크
+            # 앙각 GCC-PHAT (Mic1-Mic2 수직 쌍)
+            x1_el = self._rings[0] - float(np.mean(self._rings[0]))
+            x2_el = self._rings[1] - float(np.mean(self._rings[1]))
+            X1_el = np.fft.rfft(x1_el, n=_SRP_N_FFT)
+            X2_el = np.fft.rfft(x2_el, n=_SRP_N_FFT)
+            G_el  = X1_el * np.conj(X2_el)
+            G_el /= (np.abs(G_el) + 1e-8)
+            el_srp = np.real(_EL_PHASES @ G_el[_EL_FMASK]).astype(np.float32)
+            self._el_acc += np.maximum(0.0, el_srp)
+
+        # 방위각 바늘: MUSIC 누적 피크
         peaks = _find_peaks_srp(self._music_acc, n_peaks=1)
         if peaks:
             b, h = peaks[0]
@@ -562,8 +486,23 @@ class JointMapWidget(QWidget):
             if snr >= NEEDLE_SNR:
                 self._needle_deg    = _bin_to_angle(b)
                 self._needle_active = True
-                return
-        self._needle_active = False
+            else:
+                self._needle_active = False
+        else:
+            self._needle_active = False
+
+        # 앙각 바늘: 수직 GCC-PHAT 누적 피크
+        el_peaks = _find_peaks_srp(self._el_acc, n_peaks=1)
+        if el_peaks:
+            eb, eh = el_peaks[0]
+            el_snr = eh / (float(np.mean(self._el_acc)) + 1e-8)
+            if el_snr >= NEEDLE_SNR:
+                self._el_deg    = _bin_to_angle(eb)
+                self._el_active = True
+            else:
+                self._el_active = False
+        else:
+            self._el_active = False
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -730,6 +669,13 @@ class JointMapWidget(QWidget):
                              ML, ML + mw - fm.horizontalAdvance(s)))
             p.drawText(lx, MT + 16, s)
 
+        # ── 앙각 표시 ──
+        if self._el_active:
+            el_s = f"el {self._el_deg:+.1f}°"
+            p.setFont(QFont("Monospace", 11, QFont.Bold))
+            p.setPen(QPen(QColor(255, 210, 60), 1))   # 황금색 — 방위각 시안과 구별
+            p.drawText(ML + 6, MT + mh - 16, el_s)
+
         # ── 레이블 ──
         p.setFont(QFont("Monospace", 8))
         p.setPen(QPen(QColor(110, 110, 150), 1))
@@ -746,121 +692,6 @@ class JointMapWidget(QWidget):
         p.drawText(ML + 4, MT + mh - 4, "← Mic2")
         p.setPen(QPen(QColor(180, 100, 220), 1))
         p.drawText(ML + mw - 55, MT + mh - 4, "Mic4 →")
-
-
-# ── AngleTimeWidget ────────────────────────────────────────────────────────────
-# 각도×시간 워터폴: X=시간(좌→우), Y=각도(−ANGLE_LIMIT~+ANGLE_LIMIT), 색=SRP
-
-_ATW_NCOLS = 300   # 컬럼 수 — SpectrogramWidget 과 동일 → 3초 이력
-_ATW_HOP   = 10    # push_samples 10회마다 컬럼 추가
-
-
-class AngleTimeWidget(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.setMinimumSize(900, 100)
-        self._buf          = np.zeros((HIST_BINS, _ATW_NCOLS), dtype=np.float32)
-        self._ctr          = 0
-        self._needle_deg   = 0.0
-        self._needle_active= False
-        # MUSIC 공분산 (JointMapWidget과 독립 유지)
-        self._R_atw = (np.eye(_MU_M, dtype=np.complex128)[np.newaxis]
-                       .repeat(_MU_NF, axis=0) * 1e-6)
-
-    # JointMapWidget 이 계산한 바늘 위치를 update_frame 에서 동기화
-    def set_needle(self, deg: float, active: bool):
-        self._needle_deg    = deg
-        self._needle_active = active
-
-    def push_samples(self, mics: tuple):
-        """mics: (mic1, mic2, mic3, mic4, mic5) 채널별 샘플 배열."""
-        self._ctr += 1
-        if self._ctr < _ATW_HOP:
-            return
-        self._ctr = 0
-        # MUSIC 공분산 갱신
-        X_all = np.array([
-            np.fft.rfft(mics[i] - float(np.mean(mics[i])), n=_SRP_N_FFT)
-            for i in MUSIC_MICS
-        ])
-        Xf = X_all[:, _MU_FMASK].T
-        dR = Xf[:, :, np.newaxis] * np.conj(Xf[:, np.newaxis, :])
-        self._R_atw = MUSIC_COV_ALPHA * self._R_atw + (1.0 - MUSIC_COV_ALPHA) * dR
-        spec = music_broadband(self._R_atw)
-        spec_max = float(spec.max())
-        if spec_max > 1e-10:
-            spec /= spec_max  # [0, 1] 정규화
-        self._buf = np.roll(self._buf, -1, axis=1)
-        self._buf[:, -1] = spec.astype(np.float32)
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        try:
-            self._paint(p)
-        finally:
-            p.end()
-
-    def _paint(self, p):
-        p.setRenderHint(QPainter.Antialiasing, False)
-        w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, QColor(18, 18, 28))
-
-        ML, MR, MT, MB = 46, 8, 4, 20
-        mw = w - ML - MR
-        mh = h - MT - MB
-        if mw < 20 or mh < 20:
-            return
-
-        # ── 히트맵 ──
-        vmax = float(self._buf.max())
-        norm = (self._buf / vmax).astype(np.float32) if vmax > 1e-8 else self._buf
-        # HIST_BINS 행을 Y=각도 기준으로 배치: 행 0 = -90°(아래), 행 180 = +90°(위)
-        rgb  = _plasma(np.flipud(norm))   # 낮은 각도 → 아래
-        rgb  = np.ascontiguousarray(rgb)
-        nr, nc = rgb.shape[:2]
-        qimg = QImage(rgb.tobytes(), nc, nr, nc * 3, QImage.Format_RGB888)
-        p.drawImage(QRect(ML, MT, mw, mh), qimg)
-
-        # ── 각도 축 ──
-        p.setFont(QFont("Monospace", 8))
-        for deg in (-60, -30, 0, 30, 60):
-            frac = 1.0 - (deg + 90) / 180.0        # 뒤집기 보정
-            y    = int(MT + frac * mh)
-            alpha = 200 if deg == 0 else 90
-            p.setPen(QPen(QColor(120, 120, 160, alpha), 1,
-                          Qt.SolidLine if deg == 0 else Qt.DashLine))
-            p.drawLine(ML, y, ML + mw, y)
-            p.setPen(QPen(QColor(150, 150, 180), 1))
-            lbl = f"{deg:+d}°" if deg != 0 else "0°"
-            fm  = p.fontMetrics()
-            p.drawText(ML - fm.horizontalAdvance(lbl) - 2, y + 4, lbl)
-
-        # ── ANGLE_LIMIT 수평선 ──
-        for lim in (ANGLE_LIMIT, -ANGLE_LIMIT):
-            frac = 1.0 - (lim + 90) / 180.0
-            y    = int(MT + frac * mh)
-            p.setPen(QPen(QColor(255, 120, 30, 160), 1, Qt.DashLine))
-            p.drawLine(ML, y, ML + mw, y)
-
-        # ── 현재 바늘 위치를 오른쪽 끝 수평선으로 표시 ──
-        if self._needle_active:
-            frac = 1.0 - (self._needle_deg + 90) / 180.0
-            ny   = int(MT + frac * mh)
-            p.setPen(QPen(NEEDLE_COLOR, 3))
-            p.drawLine(ML + mw - 20, ny, ML + mw, ny)
-
-        # ── 시간 축 레이블 ──
-        total_s = _ATW_NCOLS * _ATW_HOP / 1000.0
-        p.setPen(QPen(QColor(80, 80, 100), 1))
-        p.drawText(ML + 2,       MT + mh + 14, f"−{total_s:.1f}s")
-        p.drawText(ML + mw - 22, MT + mh + 14, "now")
-
-        # ── 테두리 + 레이블 ──
-        p.setPen(QPen(QColor(70, 70, 100), 1))
-        p.setBrush(Qt.NoBrush)
-        p.drawRect(ML, MT, mw, mh)
-        p.setPen(QPen(QColor(180, 180, 200), 1))
-        p.drawText(ML + 6, MT + mh - 5, "Angle vs Time")
 
 
 # ── AudioReader ────────────────────────────────────────────────────────────────
