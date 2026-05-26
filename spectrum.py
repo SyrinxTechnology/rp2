@@ -57,6 +57,15 @@ MAX_TRACKS  = 1      # 동시 추적 음원 수
 SRP_F_LO = 300.0   # Hz — 절대 하한
 SRP_F_HI = 4000.0  # Hz — 절대 상한 (짧은 쌍 기준)
 
+# ── MUSIC 파라미터 ─────────────────────────────────────────────────────────────
+# Mic2, Mic3, Mic4, Mic5 (인덱스 1-4): 모두 Y=+40.64mm, 어퍼처 170mm
+# Mic1(인덱스 0)은 Y=-40.64mm로 다른 행이라 수평 1D DoA에서 제외
+MUSIC_MICS      = [1, 2, 3, 4]  # Mic2, Mic3, Mic4, Mic5
+MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
+MUSIC_F_LO      = 300.0         # Hz — 하한
+MUSIC_F_HI      = 4000.0        # Hz — 상한
+MUSIC_COV_ALPHA = 0.95          # EMA 감쇠 (τ ≈ 40ms @ 500Hz 업데이트)
+
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
 HIST_DECAY_FAST  = 0.980  # 빠른 감쇠 (~50ms)  — 바늘 위치 결정용
@@ -106,6 +115,22 @@ _SRP_F_M = _SRP_FREQS[_SRP_MASK]   # 표시용 주파수 빈
 
 # 각 쌍의 활성 주파수가 디스플레이(_SRP_F_M) 배열의 어느 행인지 (submask)
 _SRP_PAIR_SUBMASK_LIST: list = [_mask_k[_SRP_MASK] for _mask_k in _SRP_FMASK_LIST]
+
+# ── MUSIC 사전 계산 ────────────────────────────────────────────────────────────
+_MU_FMASK  = (_SRP_FREQS >= MUSIC_F_LO) & (_SRP_FREQS <= MUSIC_F_HI)
+_MU_FVEC   = _SRP_FREQS[_MU_FMASK]                      # (N_F,)
+_MU_NF     = int(_MU_FMASK.sum())
+_MU_M      = len(MUSIC_MICS)
+_MU_X      = np.array([MIC_POSITIONS[m, 0] for m in MUSIC_MICS])  # (M,) 단위: m
+
+# 조향벡터 배치: _MU_A[f, m, θ] = exp(j·2π·f·x_m·sin(θ)/c)
+# shape: (N_F, M, 181)
+_MU_A = np.exp(
+    2j * np.pi
+    * _MU_FVEC[:, np.newaxis, np.newaxis]                 # (N_F, 1, 1)
+    * (_MU_X[np.newaxis, :, np.newaxis] / SOUND_SPEED)    # (1, M, 1)
+    * np.sin(np.radians(_SRP_ANGLES))[np.newaxis, np.newaxis, :]  # (1, 1, 181)
+)
 
 # ── USB 연결 ──────────────────────────────────────────────────────────────────
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
@@ -175,6 +200,31 @@ def _find_peaks_srp(srp: np.ndarray, n_peaks: int = 1, min_sep: int = 15) -> lis
 def _bin_to_angle(bin_frac: float) -> float:
     """SRP 빈 인덱스(실수) → 각도(도)."""
     return bin_frac - 90.0
+
+
+def music_broadband(R: np.ndarray) -> np.ndarray:
+    """광대역 비간섭 MUSIC 의사스펙트럼.
+
+    Parameters
+    ----------
+    R : (N_F, M, M) complex128
+        주파수별 EMA 공분산 행렬.
+
+    Returns
+    -------
+    (181,) float64
+        각도 빈 −90°…+90° 에 대한 MUSIC 의사스펙트럼.
+        값이 클수록 해당 방향에 음원이 있을 가능성이 높음.
+    """
+    K = MUSIC_N_SRC
+    # 배치 고유값 분해: np.linalg.eigh는 Hermitian 행렬 전용, 오름차순 반환
+    _, V = np.linalg.eigh(R)                            # V: (N_F, M, M)
+    E_N  = V[:, :, :_MU_M - K]                          # 잡음 부공간 (N_F, M, M-K)
+    # E_N^H @ a: (N_F, M-K, M) @ (N_F, M, 181) → (N_F, M-K, 181)
+    EN_H = np.conj(E_N).transpose(0, 2, 1)              # (N_F, M-K, M)
+    proj = EN_H @ _MU_A                                  # (N_F, M-K, 181)
+    denom = np.sum(np.abs(proj) ** 2, axis=1)            # (N_F, 181)
+    return (1.0 / (denom + 1e-10)).sum(axis=0)           # (181,)
 
 
 def _srp_joint_scan_multi(mics: list):
@@ -441,6 +491,11 @@ class JointMapWidget(QWidget):
         self._joint_acc = np.zeros((n_freq, HIST_BINS), dtype=np.float32)
         self._srp_acc   = np.zeros(HIST_BINS, dtype=np.float32)
 
+        # MUSIC 상태: 주파수별 EMA 공분산 행렬 (N_F, M, M)
+        self._R_music  = (np.eye(_MU_M, dtype=np.complex128)[np.newaxis]
+                          .repeat(_MU_NF, axis=0) * 1e-6)
+        self._music_acc = np.zeros(HIST_BINS, dtype=np.float64)
+
         self._needle_deg    = 0.0
         self._needle_active = False
         self._rms_ema: float = 0.0
@@ -480,11 +535,27 @@ class JointMapWidget(QWidget):
             self._joint_acc += np.maximum(0.0, joint)
             self._srp_acc   += np.maximum(0.0, srp)
 
-        # 바늘: SRP 누적 피크
-        peaks = _find_peaks_srp(self._srp_acc, n_peaks=1)
+            # MUSIC 공분산 EMA 갱신
+            # X_all: (M, N_FFT//2+1) — MUSIC_MICS 채널 FFT
+            X_all = np.array([
+                np.fft.rfft(self._rings[i] - float(np.mean(self._rings[i])),
+                            n=_SRP_N_FFT)
+                for i in MUSIC_MICS
+            ])                                               # (M, N_FFT//2+1)
+            Xf = X_all[:, _MU_FMASK].T                      # (N_F, M)
+            dR = Xf[:, :, np.newaxis] * np.conj(Xf[:, np.newaxis, :])  # (N_F, M, M)
+            self._R_music = (MUSIC_COV_ALPHA * self._R_music
+                             + (1.0 - MUSIC_COV_ALPHA) * dR)
+
+            # MUSIC 의사스펙트럼 누적
+            music_spec = music_broadband(self._R_music)
+            self._music_acc = HIST_DECAY * self._music_acc + music_spec
+
+        # 바늘: MUSIC 누적 피크 (SRP 대신)
+        peaks = _find_peaks_srp(self._music_acc, n_peaks=1)
         if peaks:
             b, h = peaks[0]
-            snr = h / (float(np.mean(self._srp_acc)) + 1e-8)
+            snr = h / (float(np.mean(self._music_acc)) + 1e-8)
             if snr >= NEEDLE_SNR:
                 self._needle_deg    = _bin_to_angle(b)
                 self._needle_active = True
@@ -689,6 +760,9 @@ class AngleTimeWidget(QWidget):
         self._ctr          = 0
         self._needle_deg   = 0.0
         self._needle_active= False
+        # MUSIC 공분산 (JointMapWidget과 독립 유지)
+        self._R_atw = (np.eye(_MU_M, dtype=np.complex128)[np.newaxis]
+                       .repeat(_MU_NF, axis=0) * 1e-6)
 
     # JointMapWidget 이 계산한 바늘 위치를 update_frame 에서 동기화
     def set_needle(self, deg: float, active: bool):
@@ -701,9 +775,17 @@ class AngleTimeWidget(QWidget):
         if self._ctr < _ATW_HOP:
             return
         self._ctr = 0
-        srp = _srp_phat_scan_multi(mics)
+        # MUSIC 공분산 갱신
+        X_all = np.array([
+            np.fft.rfft(mics[i] - float(np.mean(mics[i])), n=_SRP_N_FFT)
+            for i in MUSIC_MICS
+        ])
+        Xf = X_all[:, _MU_FMASK].T
+        dR = Xf[:, :, np.newaxis] * np.conj(Xf[:, np.newaxis, :])
+        self._R_atw = MUSIC_COV_ALPHA * self._R_atw + (1.0 - MUSIC_COV_ALPHA) * dR
+        spec = music_broadband(self._R_atw)
         self._buf = np.roll(self._buf, -1, axis=1)
-        self._buf[:, -1] = srp
+        self._buf[:, -1] = spec.astype(np.float32)
 
     def paintEvent(self, event):
         p = QPainter(self)
