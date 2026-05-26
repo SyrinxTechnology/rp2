@@ -694,6 +694,151 @@ class JointMapWidget(QWidget):
         p.drawText(ML + mw - 55, MT + mh - 4, "Mic4 →")
 
 
+# ── AzElWidget ─────────────────────────────────────────────────────────────────
+
+class AzElWidget(QWidget):
+    """2D 방위각-앙각 히트맵.
+
+    X축: 방위각 −90°~+90°  (MUSIC 누적 의사스펙트럼)
+    Y축: 앙각   −90°~+90°  (Mic1-Mic2 GCC-PHAT 누적)
+    밝기: az_spec ⊗ el_spec 외적(outer product) 누적 — plasma 색상
+
+    소리가 (az=θ, el=φ) 방향에서 계속 오면 해당 셀이 밝아진다.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(440, 120)
+        self._map      = np.zeros((HIST_BINS, HIST_BINS), dtype=np.float32)
+        self._az_deg   = 0.0
+        self._el_deg   = 0.0
+        self._az_active = False
+        self._el_active = False
+
+    def push_spectra(
+        self,
+        az_spec: np.ndarray,
+        el_spec: np.ndarray,
+        az_deg: float,
+        el_deg: float,
+        az_active: bool,
+        el_active: bool,
+    ):
+        """az_active · el_active 가 모두 True 일 때만 맵에 누적.
+
+        신호가 없으면 decay 만 적용되어 맵이 서서히 어두워진다.
+        """
+        self._map       *= HIST_DECAY
+        self._az_deg     = az_deg
+        self._el_deg     = el_deg
+        self._az_active  = az_active
+        self._el_active  = el_active
+
+        if az_active and el_active:
+            az_n = az_spec / (float(az_spec.max()) + 1e-10)
+            el_n = el_spec / (float(el_spec.max()) + 1e-10)
+            self._map += np.maximum(
+                0.0, np.outer(el_n, az_n).astype(np.float32)
+            )
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p):
+        p.setRenderHint(QPainter.Antialiasing, False)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor(18, 18, 28))
+
+        ML, MR, MT, MB = 36, 8, 16, 22
+        mw = w - ML - MR
+        mh = h - MT - MB
+        if mw < 10 or mh < 10:
+            return
+
+        # ── 히트맵 ──
+        vmax = float(self._map.max())
+        norm = (self._map / vmax).astype(np.float32) if vmax > 1e-8 else self._map
+        rgb  = _plasma(np.flipud(norm))   # flipud: 행0(el=-90°) → 화면 아래
+        rgb  = np.ascontiguousarray(rgb)
+        nr, nc = rgb.shape[:2]
+        qimg = QImage(rgb.tobytes(), nc, nr, nc * 3, QImage.Format_RGB888)
+        p.drawImage(QRect(ML, MT, mw, mh), qimg)
+
+        # ── 격자 ──
+        p.setFont(QFont("Monospace", 7))
+        for deg in (-60, -30, 0, 30, 60):
+            alpha = 160 if deg == 0 else 70
+            style = Qt.SolidLine if deg == 0 else Qt.DashLine
+            show_lbl = deg in (-60, 0, 60)
+
+            # 수직선 — 방위각
+            fx = (deg + 90) / 180.0
+            x  = int(ML + fx * mw)
+            p.setPen(QPen(QColor(120, 120, 160, alpha), 1, style))
+            p.drawLine(x, MT, x, MT + mh)
+            if show_lbl:
+                lbl = f"{deg:+d}°" if deg != 0 else "0°"
+                fm  = p.fontMetrics()
+                p.setPen(QPen(QColor(140, 140, 170), 1))
+                p.drawText(x - fm.horizontalAdvance(lbl) // 2, MT + mh + 14, lbl)
+
+            # 수평선 — 앙각
+            fy = 1.0 - (deg + 90) / 180.0
+            y  = int(MT + fy * mh)
+            p.setPen(QPen(QColor(120, 120, 160, alpha), 1, style))
+            p.drawLine(ML, y, ML + mw, y)
+            if show_lbl:
+                lbl = f"{deg:+d}°" if deg != 0 else " 0°"
+                p.setPen(QPen(QColor(140, 140, 170), 1))
+                p.drawText(2, y + 4, lbl)
+
+        # ── 테두리 ──
+        p.setPen(QPen(QColor(70, 70, 100), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(ML, MT, mw, mh)
+
+        # ── 추정점 마커 ──
+        if self._az_active and self._el_active:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            fx_est = (self._az_deg + 90.0) / 180.0
+            fy_est = 1.0 - (self._el_deg + 90.0) / 180.0
+            xm = int(ML + fx_est * mw)
+            ym = int(MT + fy_est * mh)
+            xm = max(ML + 1, min(ML + mw - 1, xm))
+            ym = max(MT + 1, min(MT + mh - 1, ym))
+
+            # 십자선 — 시안, 두께 2
+            p.setPen(QPen(NEEDLE_COLOR, 2))
+            p.drawLine(xm - 12, ym, xm + 12, ym)
+            p.drawLine(xm, ym - 12, xm, ym + 12)
+            # 채운 원 (solid dot) — JointMapWidget 앵커점과 동일 스타일
+            p.setBrush(NEEDLE_COLOR)
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QPoint(xm, ym), 5, 5)
+            p.setBrush(Qt.NoBrush)
+            # 좌표 텍스트
+            p.setFont(QFont("Monospace", 11, QFont.Bold))
+            p.setPen(QPen(NEEDLE_COLOR, 1))
+            tx = xm + 9 if xm + 80 < ML + mw else xm - 79
+            p.drawText(tx, ym - 2, f"az{self._az_deg:+.1f}°")
+            p.drawText(tx, ym + 13, f"el{self._el_deg:+.1f}°")
+            p.setRenderHint(QPainter.Antialiasing, False)
+
+        # ── 축 라벨 ──
+        p.setFont(QFont("Monospace", 8))
+        p.setPen(QPen(QColor(110, 110, 150), 1))
+        p.drawText(ML + 4, MT + 11, "Az-El  (az: MUSIC · el: GCC-PHAT)")
+        p.setPen(QPen(QColor(0, 229, 255), 1))
+        p.drawText(ML + mw - 38, MT + mh - 4, "az →")
+        p.setPen(QPen(QColor(255, 210, 60), 1))
+        p.drawText(2, MT + 6, "el")
+        p.drawText(2, MT + 16, "↑")
+
+
 # ── AudioReader ────────────────────────────────────────────────────────────────
 
 class AudioReader(QThread):
@@ -738,6 +883,7 @@ class MainWindow(QMainWindow):
         self.spec_4 = SpectrumWidget("Mic4 (+36,+41mm) GrpB-R")
         self.spec_5 = SpectrumWidget("Mic5 (+170,+41mm) GrpC-L")
         self.doa    = JointMapWidget()
+        self.azel   = AzElWidget()
 
         # 스펙트럼 2×2 그리드 + Mic5 단독 행
         spec_top = QWidget()
@@ -759,7 +905,7 @@ class MainWindow(QMainWindow):
         hl_bot.setContentsMargins(0, 0, 0, 0)
         hl_bot.setSpacing(2)
         hl_bot.addWidget(self.spec_5, stretch=1)
-        hl_bot.addWidget(QWidget(), stretch=1)   # 빈 자리 — Mic5를 절반 너비로 고정
+        hl_bot.addWidget(self.azel, stretch=1)
 
         container = QWidget()
         vl = QVBoxLayout(container)
@@ -786,6 +932,11 @@ class MainWindow(QMainWindow):
             self.spec_4.push_samples(mics[3])
             self.spec_5.push_samples(mics[4])
             self.doa.push_samples(mics)
+            self.azel.push_spectra(
+                self.doa._music_acc, self.doa._el_acc,
+                self.doa._needle_deg, self.doa._el_deg,
+                self.doa._needle_active, self.doa._el_active,
+            )
             updated = True
         if updated:
             self.spec_1.update()
@@ -794,6 +945,7 @@ class MainWindow(QMainWindow):
             self.spec_4.update()
             self.spec_5.update()
             self.doa.update()
+            self.azel.update()
 
 
 if __name__ == "__main__":
