@@ -51,43 +51,59 @@ MAX_TRACKS  = 1      # 동시 추적 음원 수
 
 # 공간 앨리어싱 방지 주파수 마스크
 # f_alias = c / (2·Δx_max) = 343 / (2 × 0.07366) ≈ 2329 Hz
-GCC_FREQ_LOW  = 500.0   # Hz — 공간 분해능 부족 구간 제거
-GCC_FREQ_HIGH = 2200.0  # Hz — 공간 앨리어싱 한계(2329 Hz) 이하로 마진 확보
+GCC_FREQ_LOW     = 600.0  # Hz — d_max=λ/8 기준(582 Hz) 이상, 공간분해능 유효 구간
+ALIASING_MARGIN  = 0.95  # 쌍별 f_alias 대비 마진 (각 쌍 상한 = f_alias × margin)
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
 HIST_DECAY_FAST  = 0.980  # 빠른 감쇠 (~50ms)  — 바늘 위치 결정용
-ENERGY_GATE      = 15.0   # RMS < 이 값이면 SRP 업데이트 스킵
-NEEDLE_SNR       = 1.8    # 바늘 표시 최소 SNR (peak / mean)
+ENERGY_GATE      = 6.0    # RMS < 이 값이면 SRP 업데이트 스킵
+BRIGHTNESS_REF   = 15.0   # 히트맵 밝기 tanh 기준치 (조용=어둡, 큰소리=밝음)
+NEEDLE_SNR       = 1.5    # 바늘 표시 최소 SNR (peak / mean)
 
 GCC_ML_ALPHA = 0.75       # GCC-ML 지수 평활 계수 — GCC_HOP=4ms 기준 τ ≈ 16 ms
 
 NEEDLE_COLOR = QColor(0, 229, 255)   # 시안 — plasma 팔레트에 없는 색
 
 # ── SRP-PHAT 사전 계산 ─────────────────────────────────────────────────────────
-# 멀티페어: SRP_PAIRS 각 쌍에 대해 위상 행렬을 사전 계산.
+# 쌍별 주파수 상한: f_hi_k = min(c/(2·Δx_k) · ALIASING_MARGIN, Nyquist)
+#   - 짧은 베이스라인 쌍(M2-M3, M3-M4)은 ~4kHz까지 사용 가능 → GCC 대역폭 대폭 증가
+#   - 긴 베이스라인 쌍(M2-M4)은 aliasing 한계(2328Hz) 근처까지만 사용
 #
-#   srp(θ) = Σ_pairs Re{ Σ_ω  G_PHAT_k(ω) · e^(j·2π·f·τ_k(θ)) }
-#
-# τ_k(θ) = Δx_k · sin(θ) / c   (X방향 수평 베이스라인 기준)
-# 쌍별 행렬 곱: (181, n_active) @ (n_active,) → (181,)  — 쌍 수만큼 반복 후 합산
-_SRP_N_FFT  = 1 << int(math.ceil(math.log2(2 * GCC_WIN - 1)))   # 4096
+# 대역폭 확장 효과:
+#   - PHAT GCC 시간분해능 Δτ ≈ 1/B. B가 넓을수록 TDOA 피크 선명
+#   - 기존 B=1600Hz → Δτ≈10samp(너무 넓음). 개선 후 B≈3900Hz → Δτ≈4samp
+_SRP_N_FFT  = 1 << int(math.ceil(math.log2(2 * GCC_WIN - 1)))   # 1024 @ GCC_WIN=512
 _SRP_FREQS  = np.fft.rfftfreq(_SRP_N_FFT, d=1.0 / SAMPLE_RATE)
-_SRP_MASK   = (_SRP_FREQS >= GCC_FREQ_LOW) & (_SRP_FREQS <= GCC_FREQ_HIGH)
-_SRP_F_M    = _SRP_FREQS[_SRP_MASK]                              # 활성 주파수 빈
+_SRP_ANGLES = np.arange(-90, 91, 1.0)                            # (181,) −90°…+90°
 
-_SRP_ANGLES = np.arange(-90, 91, 1.0)                            # (181,)  −90°…+90°
+_SRP_PHASES_LIST:      list = []
+_SRP_DX_LIST:          list = []   # 각 쌍의 X방향 베이스라인 (m)
+_SRP_FMASK_LIST:       list = []   # FFT 전체 빈 중 쌍별 활성 마스크
+_SRP_F_HI_LIST:        list = []   # 쌍별 주파수 상한 (Hz)
 
-# 쌍별 위상 행렬 리스트: _SRP_PHASES_LIST[k] shape (181, n_active)
-_SRP_PHASES_LIST: list = []
-_SRP_DX_LIST:    list = []   # 각 쌍의 X방향 베이스라인 (m)
 for _pi, _pj in SRP_PAIRS:
-    _dx   = float(MIC_POSITIONS[_pj, 0] - MIC_POSITIONS[_pi, 0])
-    _taus = (_dx / SOUND_SPEED) * np.sin(np.radians(_SRP_ANGLES))
+    _dx      = float(MIC_POSITIONS[_pj, 0] - MIC_POSITIONS[_pi, 0])
+    _f_alias = SOUND_SPEED / (2 * abs(_dx))
+    _f_hi_k  = min(_f_alias * ALIASING_MARGIN, SAMPLE_RATE / 2 * ALIASING_MARGIN)
+    _mask_k  = (_SRP_FREQS >= GCC_FREQ_LOW) & (_SRP_FREQS <= _f_hi_k)
+    _f_m_k   = _SRP_FREQS[_mask_k]
+    _taus    = (_dx / SOUND_SPEED) * np.sin(np.radians(_SRP_ANGLES))
+    _SRP_FMASK_LIST.append(_mask_k)
+    _SRP_F_HI_LIST.append(_f_hi_k)
     _SRP_PHASES_LIST.append(
-        np.exp(2j * np.pi * _taus[:, np.newaxis] * _SRP_F_M[np.newaxis, :])
+        np.exp(2j * np.pi * _taus[:, np.newaxis] * _f_m_k[np.newaxis, :])
     )
     _SRP_DX_LIST.append(_dx)
+
+# 디스플레이용 통합 주파수 축 (모든 쌍의 union)
+_SRP_MASK = np.zeros(len(_SRP_FREQS), dtype=bool)
+for _m in _SRP_FMASK_LIST:
+    _SRP_MASK |= _m
+_SRP_F_M = _SRP_FREQS[_SRP_MASK]   # 표시용 주파수 빈
+
+# 각 쌍의 활성 주파수가 디스플레이(_SRP_F_M) 배열의 어느 행인지 (submask)
+_SRP_PAIR_SUBMASK_LIST: list = [_mask_k[_SRP_MASK] for _mask_k in _SRP_FMASK_LIST]
 
 # ── USB 연결 ──────────────────────────────────────────────────────────────────
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
@@ -117,7 +133,7 @@ def _srp_phat_scan_multi(mics: list) -> np.ndarray:
         X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
         G  = X1 * np.conj(X2)
         G /= (np.abs(G) + 1e-8)
-        G_m = G[_SRP_MASK]
+        G_m = G[_SRP_FMASK_LIST[k]]           # 쌍별 활성 주파수만 선택
         srp += np.real(_SRP_PHASES_LIST[k] @ G_m)
     return srp
 
@@ -174,8 +190,9 @@ def _srp_joint_scan_multi(mics: list):
         X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
         G  = X1 * np.conj(X2)
         G /= (np.abs(G) + 1e-8)
-        G_m = G[_SRP_MASK]                                        # (n_active,)
-        joint += np.real(G_m[:, np.newaxis] * _SRP_PHASES_LIST[k].T).astype(np.float32)
+        G_m = G[_SRP_FMASK_LIST[k]]                               # (n_active_k,)
+        sm  = _SRP_PAIR_SUBMASK_LIST[k]
+        joint[sm] += np.real(G_m[:, np.newaxis] * _SRP_PHASES_LIST[k].T).astype(np.float32)
     srp_sum = joint.sum(axis=0)                                   # (181,)
     return joint, srp_sum
 
@@ -192,8 +209,8 @@ def _ml_state_update_multi(mics: list,
     for k, (i, j) in enumerate(SRP_PAIRS):
         x1 = mics[i] - float(np.mean(mics[i]))
         x2 = mics[j] - float(np.mean(mics[j]))
-        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_MASK]
-        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_MASK]
+        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]  # 쌍별 주파수
+        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]
         new_gxx.append(a * gxx_list[k] + (1.0 - a) * (X1.real**2 + X1.imag**2))
         new_gyy.append(a * gyy_list[k] + (1.0 - a) * (X2.real**2 + X2.imag**2))
         new_gxy.append(a * gxy_list[k] + (1.0 - a) * (X1 * np.conj(X2)))
@@ -228,8 +245,8 @@ def _srp_ml_scan_multi(mics: list,
     for k, (i, j) in enumerate(SRP_PAIRS):
         x1 = mics[i] - float(np.mean(mics[i]))
         x2 = mics[j] - float(np.mean(mics[j]))
-        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_MASK]
-        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_MASK]
+        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]  # 쌍별 주파수
+        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_FMASK_LIST[k]]
         G_cur = X1 * np.conj(X2)
 
         coh2   = np.abs(gxy_list[k])**2 / (gxx_list[k] * gyy_list[k] + 1e-12)
@@ -237,7 +254,8 @@ def _srp_ml_scan_multi(mics: list,
         w_scot = np.sqrt(coh2)
         G_scot = w_scot * G_cur / (np.abs(G_cur) + 1e-10)
 
-        joint += np.real(G_scot[:, np.newaxis] * _SRP_PHASES_LIST[k].T).astype(np.float32)
+        sm = _SRP_PAIR_SUBMASK_LIST[k]
+        joint[sm] += np.real(G_scot[:, np.newaxis] * _SRP_PHASES_LIST[k].T).astype(np.float32)
     srp_sum = joint.sum(axis=0)
     return joint, srp_sum
 
@@ -479,11 +497,10 @@ class JointMapWidget(QWidget):
         self._needle_active = False
         self._rms_ema: float = 0.0
 
-        # GCC-ML 지수 평활 상태 (쌍별, 활성 주파수 빈 수 = len(_SRP_F_M))
-        n_act = len(_SRP_F_M)
-        self._gxx_list = [np.full(n_act, 1e-6, dtype=np.float64) for _ in SRP_PAIRS]
-        self._gyy_list = [np.full(n_act, 1e-6, dtype=np.float64) for _ in SRP_PAIRS]
-        self._gxy_list = [np.zeros(n_act, dtype=np.complex128)   for _ in SRP_PAIRS]
+        # GCC-ML 지수 평활 상태 (쌍별 활성 주파수 빈 수: 각 쌍마다 다름)
+        self._gxx_list = [np.full(int(m.sum()), 1e-6, dtype=np.float64) for m in _SRP_FMASK_LIST]
+        self._gyy_list = [np.full(int(m.sum()), 1e-6, dtype=np.float64) for m in _SRP_FMASK_LIST]
+        self._gxy_list = [np.zeros(int(m.sum()), dtype=np.complex128)   for m in _SRP_FMASK_LIST]
 
     def push_samples(self, mics: tuple):
         """mics: (mic1, mic2, mic3, mic4) 채널별 샘플 배열."""
@@ -564,7 +581,7 @@ class JointMapWidget(QWidget):
             norm = self._joint_acc
 
         # 신호 에너지에 따라 밝기 조절: 조용할 때 → 검정, 클 때 → 최대 밝기
-        energy_gain = float(np.clip(math.tanh(self._rms_ema / ENERGY_GATE), 0.0, 1.0))
+        energy_gain = float(np.clip(math.tanh(self._rms_ema / BRIGHTNESS_REF), 0.0, 1.0))
         norm = (norm * energy_gain).astype(np.float32)
 
         # 탐지각 한계 밖은 어둡게
@@ -705,8 +722,9 @@ class JointMapWidget(QWidget):
         # ── 레이블 ──
         p.setFont(QFont("Monospace", 8))
         p.setPen(QPen(QColor(110, 110, 150), 1))
-        _dx_str = "/".join(f"{dx*1000:.0f}" for dx in _SRP_DX_LIST)
-        info = (f"Freq-Angle Coherence  |  {_SRP_F_M[0]:.0f}–{_SRP_F_M[-1]:.0f} Hz  |  "
+        _dx_str  = "/".join(f"{dx*1000:.0f}" for dx in _SRP_DX_LIST)
+        _fhi_str = "/".join(f"{fh:.0f}" for fh in _SRP_F_HI_LIST)
+        info = (f"Freq-Angle Coherence  |  {GCC_FREQ_LOW:.0f}–[{_fhi_str}] Hz  |  "
                 f"lim=±{ANGLE_LIMIT:.0f}°  snr≥{NEEDLE_SNR}  Δx=[{_dx_str}]mm")
         fm2 = p.fontMetrics()
         p.drawText(w // 2 - fm2.horizontalAdvance(info) // 2, h - 6, info)
@@ -852,7 +870,7 @@ class MainWindow(QMainWindow):
     def __init__(self, q: queue.Queue):
         super().__init__()
         self.q = q
-        self.setWindowTitle("RP2040 INMP441 ×4  |  2 I2S Groups  |  Freq-Angle Coherence  |  48kHz")
+        self.setWindowTitle("RP2040 INMP441 ×4  |  2 I2S Groups  |  Freq-Angle Coherence  |  16kHz")
         self.setStyleSheet("background-color: #12121c;")
 
         self.spec_1 = SpectrumWidget("Mic1 (0,-81mm) GrpA-L")
