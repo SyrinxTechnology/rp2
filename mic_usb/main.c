@@ -7,54 +7,86 @@
 #include "i2s_rx.pio.h"
 #include "iso_vendor.h"
 
-#define SAMPLE_RATE   48000
-#define PIN_SCK       2       // GP2=SCK, GP3=WS (side-set)
-#define PIN_SD        4       // GP4=SD (both mics share, L/R pin selects channel)
+#define SAMPLE_RATE   16000
+#define PIN_SCK       2       // GP2=SCK, GP3=WS (side-set, SM0 drives)
+#define PIN_SD_A      4       // GP4=SD_A  Group A: Mic1(Left) + Mic2(Right)
+#define PIN_SD_B      5       // GP5=SD_B  Group B: Mic3(Left) + Mic4(Right)
 
-// 48 stereo pairs = 1 ms at 48 kHz → exactly one 192-byte ISO packet per DMA IRQ
-#define BUF_SAMPLES   48
-#define ISO_BYTES     (BUF_SAMPLES * 2 * sizeof(int16_t))   // 192
+// 16 stereo pairs per group, 4 channels total → 128-byte ISO packet per 1 ms
+#define BUF_SAMPLES   16
+#define N_CH          4
+#define ISO_BYTES     (BUF_SAMPLES * N_CH * sizeof(int16_t))   // 384
 
-static uint32_t i2s_buf[2][BUF_SAMPLES * 2];
-static int16_t  pcm_buf[BUF_SAMPLES * 2];   // interleaved int16: [L0,R0,L1,R1,...]
+static uint32_t i2s_buf_a[2][BUF_SAMPLES * 2];   // Group A double-buffer (SM0)
+static uint32_t i2s_buf_b[2][BUF_SAMPLES * 2];   // Group B double-buffer (SM1)
+// 4-ch interleaved: [Mic1, Mic2, Mic3, Mic4, Mic1, Mic2, ...]
+static int16_t  pcm_buf[BUF_SAMPLES * N_CH];
 
-static int dma_chan;
+static int dma_chan_a, dma_chan_b;
 static volatile int active_buf = 0;
 static volatile int buf_ready  = -1;
 
 static void dma_irq_handler(void) {
-    dma_hw->ints0 = 1u << dma_chan;
+    if (!(dma_hw->ints0 & (1u << dma_chan_a))) return;
+    dma_hw->ints0 = 1u << dma_chan_a;
 
     buf_ready  = active_buf;
     active_buf ^= 1;
-    dma_channel_set_write_addr(dma_chan, i2s_buf[active_buf], true);
+    // Restart both channels for the next buffer
+    dma_channel_set_write_addr(dma_chan_a, i2s_buf_a[active_buf], true);
+    dma_channel_set_write_addr(dma_chan_b, i2s_buf_b[active_buf], true);
 }
 
 static void dma_start(void) {
-    dma_channel_config c = dma_channel_get_default_config(dma_chan);
-    channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
-    channel_config_set_read_increment(&c, false);
-    channel_config_set_write_increment(&c, true);
-    channel_config_set_dreq(&c, pio_get_dreq(pio0, 0, false));
-    dma_channel_configure(dma_chan, &c,
-        i2s_buf[active_buf],
-        &pio0->rxf[0],
-        BUF_SAMPLES * 2,
-        true);
+    // Channel A: SM0 (pio0->rxf[0]) → i2s_buf_a
+    dma_channel_config ca = dma_channel_get_default_config(dma_chan_a);
+    channel_config_set_transfer_data_size(&ca, DMA_SIZE_32);
+    channel_config_set_read_increment(&ca, false);
+    channel_config_set_write_increment(&ca, true);
+    channel_config_set_dreq(&ca, pio_get_dreq(pio0, 0, false));
+    dma_channel_configure(dma_chan_a, &ca,
+        i2s_buf_a[active_buf], &pio0->rxf[0], BUF_SAMPLES * 2, false);
+
+    // Channel B: SM1 (pio0->rxf[1]) → i2s_buf_b
+    dma_channel_config cb = dma_channel_get_default_config(dma_chan_b);
+    channel_config_set_transfer_data_size(&cb, DMA_SIZE_32);
+    channel_config_set_read_increment(&cb, false);
+    channel_config_set_write_increment(&cb, true);
+    channel_config_set_dreq(&cb, pio_get_dreq(pio0, 1, false));
+    dma_channel_configure(dma_chan_b, &cb,
+        i2s_buf_b[active_buf], &pio0->rxf[1], BUF_SAMPLES * 2, false);
+
+    // Start both simultaneously
+    dma_start_channel_mask((1u << dma_chan_a) | (1u << dma_chan_b));
 }
 
 int main(void) {
     board_init();
 
-    // I2S PIO 초기화
     PIO pio = pio0;
-    uint sm = 0;
     uint offset = pio_add_program(pio, &i2s_rx_program);
-    i2s_rx_program_init(pio, sm, offset, PIN_SCK, PIN_SD, SAMPLE_RATE);
 
-    // DMA 초기화 + 인터럽트 등록
-    dma_chan = dma_claim_unused_channel(true);
-    dma_channel_set_irq0_enabled(dma_chan, true);
+    // SM0: Group A — drives SCK/WS (GP2/GP3) + reads SD_A (GP4)
+    i2s_rx_program_init(pio, 0, offset, PIN_SCK, PIN_SD_A, SAMPLE_RATE);
+    // i2s_rx_program_init() briefly enables SM0 then we stop it.
+    // The PC has advanced past offset, so we must reset it explicitly
+    // before the lockstep start — otherwise SM0/SM1 start at different
+    // program positions and L/R framing is misaligned.
+    pio_sm_set_enabled(pio, 0, false);
+    pio_sm_clear_fifos(pio, 0);
+    pio_sm_restart(pio, 0);
+    pio_sm_exec(pio, 0, pio_encode_jmp(offset));   // PC ← program start
+
+    // SM1: Group B — reads SD_B (GP5) only; SCK/WS remain driven by SM0
+    i2s_rx_slave_init(pio, 1, offset, PIN_SCK, PIN_SD_B, SAMPLE_RATE);
+
+    // Start SM0 and SM1 in lockstep so they sample on the same SCK edges
+    pio_enable_sm_mask_in_sync(pio, (1u << 0) | (1u << 1));
+
+    // DMA: only channel A fires IRQ; handler restarts both
+    dma_chan_a = dma_claim_unused_channel(true);
+    dma_chan_b = dma_claim_unused_channel(true);
+    dma_channel_set_irq0_enabled(dma_chan_a, true);
     irq_set_exclusive_handler(DMA_IRQ_0, dma_irq_handler);
     irq_set_enabled(DMA_IRQ_0, true);
     dma_start();
@@ -71,11 +103,13 @@ int main(void) {
         if (ready < 0) continue;
         buf_ready = -1;
 
-        // INMP441 32-bit word:  bit31=0 (delay), bits[30:7]=24-bit audio, bits[6:0]=0
-        // (int32_t)word >> 15 maps bits[30:15] → int16
+        // INMP441 32-bit word: (int32_t)word >> 15 → int16
+        // 4-ch interleave: [Mic1, Mic2, Mic3, Mic4, ...]
         for (int i = 0; i < BUF_SAMPLES; i++) {
-            pcm_buf[2 * i]     = (int16_t)((int32_t)i2s_buf[ready][2 * i]     >> 15);
-            pcm_buf[2 * i + 1] = (int16_t)((int32_t)i2s_buf[ready][2 * i + 1] >> 15);
+            pcm_buf[4*i]   = (int16_t)((int32_t)i2s_buf_a[ready][2*i]   >> 15); // Mic1 (A-L)
+            pcm_buf[4*i+1] = (int16_t)((int32_t)i2s_buf_a[ready][2*i+1] >> 15); // Mic2 (A-R)
+            pcm_buf[4*i+2] = (int16_t)((int32_t)i2s_buf_b[ready][2*i]   >> 15); // Mic3 (B-L)
+            pcm_buf[4*i+3] = (int16_t)((int32_t)i2s_buf_b[ready][2*i+1] >> 15); // Mic4 (B-R)
         }
 
         if (iso_vendor_mounted()) {

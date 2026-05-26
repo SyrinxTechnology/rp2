@@ -7,8 +7,8 @@
 #define ISO_VENDOR_SUBCLASS  0x02
 #define ISO_VENDOR_PROTOCOL  0x00
 
-// 48kHz × 2ch × 2 bytes / 1000 frames = 192 bytes per USB SOF frame
-#define ISO_PACKET_SIZE  192
+// 16kHz × 4ch × 2 bytes / 1000 frames = 128 bytes per USB SOF frame
+#define ISO_PACKET_SIZE  128
 
 static uint8_t _ep_in;
 static bool    _mounted;

@@ -8,6 +8,6 @@
 
 bool iso_vendor_mounted(void);
 
-// Queue one ISO IN packet (up to 192 bytes for 48kHz stereo 16-bit).
+// Queue one ISO IN packet (up to 128 bytes for 16kHz 4ch 16-bit).
 // Returns false if not mounted or previous transfer still in flight (dropped packet).
 bool iso_vendor_write(const uint8_t *data, uint16_t len);

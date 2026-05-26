@@ -12,31 +12,47 @@ from PyQt5.QtGui import (QPainter, QColor, QPen, QFont,
                          QLinearGradient, QBrush, QPolygon, QImage)
 
 # ── 기본 상수 ──────────────────────────────────────────────────────────────────
-SAMPLE_RATE  = 48000
-FFT_SIZE     = 2048
-BUF_SAMPLES  = 48           # ISO 펌웨어 버퍼 크기 (1ms @ 48kHz)
-USB_READ     = BUF_SAMPLES * 2 * 2   # 192 bytes
+SAMPLE_RATE  = 16000
+FFT_SIZE     = 1024
+BUF_SAMPLES  = 16           # ISO 펌웨어 버퍼 크기 (1ms @ 16kHz)
+USB_READ     = BUF_SAMPLES * 4 * 2   # 128 bytes (4ch × 2 bytes × 16 samples)
 
-# ── DoA / GCC 파라미터 ─────────────────────────────────────────────────────────
-MIC_DIST_M  = 0.094                           # 마이크 간격 9.4 cm
+# ── 마이크 배열 기하 ────────────────────────────────────────────────────────────
+# 좌표 단위: 빵판 1칸 = 2.54 mm
+PITCH         = 0.00254
+MIC_POSITIONS = np.array([
+    [ 0,  -32],  # Mic1  (    0, -81.28 mm)  Group A Left
+    [ 0,    0],  # Mic2  (    0,   0.00 mm)  Group A Right
+    [15,    0],  # Mic3  (+38.10,  0.00 mm)  Group B Left
+    [29,    0],  # Mic4  (+73.66,  0.00 mm)  Group B Right
+], dtype=float) * PITCH
+
+# SRP에 사용할 수평(X축) 마이크 쌍 — Mic2·3·4 선형 배열 (0-indexed)
+SRP_PAIRS = [(1, 2), (1, 3), (2, 3)]  # Mic2-Mic3, Mic2-Mic4, Mic3-Mic4
+
 SOUND_SPEED = 343.0
-MAX_LAG     = int(math.ceil(MIC_DIST_M / SOUND_SPEED * SAMPLE_RATE))  # ≈ 14
+
+# 최대 수평 베이스라인 기준으로 MAX_LAG / ANGLE_LIMIT 계산
+_SRP_MAX_DX = max(
+    abs(float(MIC_POSITIONS[j, 0] - MIC_POSITIONS[i, 0]))
+    for i, j in SRP_PAIRS
+)   # Mic2–Mic4 = 73.66 mm
+MAX_LAG     = int(math.ceil(_SRP_MAX_DX / SOUND_SPEED * SAMPLE_RATE))  # ≈ 11
 
 # 물리적 탐지각 한계
-# τ_max(정확값) = d/c × fs = 13.14 샘플  → ±90° 이론 최대
-# MAX_LAG - 1 샘플 마진 적용 시의 최대 각도:
-#   asin((MAX_LAG-1)/τ_max) ≈ 81°  → 이 이상에서 TDOA 추정이 포화·왜곡됨
-_TAU_MAX_F  = MIC_DIST_M * SAMPLE_RATE / SOUND_SPEED           # ≈ 13.14 샘플 (물리값)
-ANGLE_LIMIT = math.degrees(math.asin(min(1.0, (MAX_LAG - 1) / _TAU_MAX_F)))  # ≈ 81°
+# τ_max = Δx_max/c × fs  → ±90° 이론 최대
+# MAX_LAG - 1 샘플 마진 적용 시의 최대 각도
+_TAU_MAX_F  = _SRP_MAX_DX * SAMPLE_RATE / SOUND_SPEED
+ANGLE_LIMIT = math.degrees(math.asin(min(1.0, (MAX_LAG - 1) / _TAU_MAX_F)))
 
-GCC_WIN     = 2048   # GCC 창 크기 (~42 ms) — SNR과 반응속도의 균형점
-GCC_HOP     = 4      # 매 4 패킷(4 ms)마다 GCC 계산
+GCC_WIN     = 512    # GCC 창 크기 (32 ms @ 16kHz) — 고속 물체 추적용
+GCC_HOP     = 2      # 매 2 패킷(2 ms)마다 GCC 계산 → 500 Hz 업데이트
 MAX_TRACKS  = 1      # 동시 추적 음원 수
 
 # 공간 앨리어싱 방지 주파수 마스크
-# f_max = c / (2d) = 343 / (2 × 0.094) ≈ 1824 Hz 이상은 TDOA 모호
-GCC_FREQ_LOW  = 500.0   # Hz — d < λ/4 구간(< 912 Hz) 제거: 공간 분해능 부족
-GCC_FREQ_HIGH = 1700.0  # Hz — 공간 앨리어싱 주파수(1824 Hz) 이하
+# f_alias = c / (2·Δx_max) = 343 / (2 × 0.07366) ≈ 2329 Hz
+GCC_FREQ_LOW  = 500.0   # Hz — 공간 분해능 부족 구간 제거
+GCC_FREQ_HIGH = 2200.0  # Hz — 공간 앨리어싱 한계(2329 Hz) 이하로 마진 확보
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
@@ -49,22 +65,29 @@ GCC_ML_ALPHA = 0.75       # GCC-ML 지수 평활 계수 — GCC_HOP=4ms 기준 �
 NEEDLE_COLOR = QColor(0, 229, 255)   # 시안 — plasma 팔레트에 없는 색
 
 # ── SRP-PHAT 사전 계산 ─────────────────────────────────────────────────────────
-# GCC_WIN 고정이므로 FFT 크기, 주파수 마스크, 위상 행렬을 한 번만 계산한다.
+# 멀티페어: SRP_PAIRS 각 쌍에 대해 위상 행렬을 사전 계산.
 #
-#   srp(θ) = Re{ Σ_ω  G_PHAT(ω) · e^(j·2π·f·τ(θ)) }
+#   srp(θ) = Σ_pairs Re{ Σ_ω  G_PHAT_k(ω) · e^(j·2π·f·τ_k(θ)) }
 #
-# τ(θ) = d·sin(θ)/c   (연속 지연, 초 단위)
-# G_PHAT 행렬 곱: (181, n_active) @ (n_active,) → (181,)  — 매우 빠름
+# τ_k(θ) = Δx_k · sin(θ) / c   (X방향 수평 베이스라인 기준)
+# 쌍별 행렬 곱: (181, n_active) @ (n_active,) → (181,)  — 쌍 수만큼 반복 후 합산
 _SRP_N_FFT  = 1 << int(math.ceil(math.log2(2 * GCC_WIN - 1)))   # 4096
 _SRP_FREQS  = np.fft.rfftfreq(_SRP_N_FFT, d=1.0 / SAMPLE_RATE)
 _SRP_MASK   = (_SRP_FREQS >= GCC_FREQ_LOW) & (_SRP_FREQS <= GCC_FREQ_HIGH)
 _SRP_F_M    = _SRP_FREQS[_SRP_MASK]                              # 활성 주파수 빈
 
 _SRP_ANGLES = np.arange(-90, 91, 1.0)                            # (181,)  −90°…+90°
-_SRP_TAUS   = (MIC_DIST_M / SOUND_SPEED) * np.sin(np.radians(_SRP_ANGLES))  # τ (초)
 
-# 위상 행렬: _SRP_PHASES[i, k] = e^(j·2π·f_k·τ_i)  → shape (181, n_active)
-_SRP_PHASES = np.exp(2j * np.pi * _SRP_TAUS[:, np.newaxis] * _SRP_F_M[np.newaxis, :])
+# 쌍별 위상 행렬 리스트: _SRP_PHASES_LIST[k] shape (181, n_active)
+_SRP_PHASES_LIST: list = []
+_SRP_DX_LIST:    list = []   # 각 쌍의 X방향 베이스라인 (m)
+for _pi, _pj in SRP_PAIRS:
+    _dx   = float(MIC_POSITIONS[_pj, 0] - MIC_POSITIONS[_pi, 0])
+    _taus = (_dx / SOUND_SPEED) * np.sin(np.radians(_SRP_ANGLES))
+    _SRP_PHASES_LIST.append(
+        np.exp(2j * np.pi * _taus[:, np.newaxis] * _SRP_F_M[np.newaxis, :])
+    )
+    _SRP_DX_LIST.append(_dx)
 
 # ── USB 연결 ──────────────────────────────────────────────────────────────────
 dev = usb.core.find(idVendor=0xCafe, idProduct=0x4020)
@@ -77,24 +100,26 @@ ep_in = [e for cfg in dev for intf in cfg for e in intf
 
 # ── SRP-PHAT 코어 ─────────────────────────────────────────────────────────────
 
-def _srp_phat_scan(x1: np.ndarray, x2: np.ndarray) -> np.ndarray:
-    """진짜 SRP-PHAT: 181개 각도 빈(−90°…+90°, 1° 간격)의 교차상관 파워 반환.
+def _srp_phat_scan_multi(mics: list) -> np.ndarray:
+    """멀티페어 SRP-PHAT: SRP_PAIRS 모든 쌍의 합산.
 
-    srp(θ) = Re{ Σ_ω  G_PHAT(ω) · e^(j·2π·f·τ(θ)) }
+    srp(θ) = Σ_k Re{ Σ_ω  G_PHAT_k(ω) · e^(j·2π·f·τ_k(θ)) }
 
-    - 정수 TDOA 격자가 아니라 각 각도에 대응하는 연속 지연 τ(θ)=d·sin(θ)/c 에서
-      직접 평가하므로 MAX_LAG 이산화 오차 없음.
-    - 위상 행렬 _SRP_PHASES 사전 계산 덕분에 행렬-벡터 곱 한 번으로 완료.
-    - 주파수 마스크 [GCC_FREQ_LOW, GCC_FREQ_HIGH] 적용 (공간 앨리어싱 방지).
+    - τ_k(θ) = Δx_k · sin(θ) / c  (쌍별 X방향 베이스라인)
+    - 쌍별 _SRP_PHASES_LIST[k] 사전 계산 행렬 사용
+    - mics: 4채널 신호 리스트 [mic1, mic2, mic3, mic4]
     """
-    x1 = x1 - float(np.mean(x1))
-    x2 = x2 - float(np.mean(x2))
-    X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
-    X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
-    G  = X1 * np.conj(X2)
-    G /= (np.abs(G) + 1e-8)          # PHAT 정규화
-    G_m = G[_SRP_MASK]               # 활성 주파수 빈만 추출 (n_active,)
-    return np.real(_SRP_PHASES @ G_m) # (181,)
+    srp = np.zeros(HIST_BINS)
+    for k, (i, j) in enumerate(SRP_PAIRS):
+        x1 = mics[i] - float(np.mean(mics[i]))
+        x2 = mics[j] - float(np.mean(mics[j]))
+        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
+        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
+        G  = X1 * np.conj(X2)
+        G /= (np.abs(G) + 1e-8)
+        G_m = G[_SRP_MASK]
+        srp += np.real(_SRP_PHASES_LIST[k] @ G_m)
+    return srp
 
 
 def _find_peaks_srp(srp: np.ndarray, n_peaks: int = 1, min_sep: int = 15) -> list:
@@ -127,88 +152,92 @@ def _bin_to_angle(bin_frac: float) -> float:
     return bin_frac - 90.0
 
 
-def _srp_joint_scan(x1: np.ndarray, x2: np.ndarray):
-    """주파수-각도 공동 coherence 맵 + SRP 합산.
+def _srp_joint_scan_multi(mics: list):
+    """멀티페어 주파수-각도 공동 coherence 맵 + SRP 합산.
 
-    joint[k, i] = Re{ G_PHAT(f_k) · e^(j·2π·f_k·τ(θ_i)) }
+    joint[k, i] = Σ_pairs Re{ G_PHAT_p(f_k) · e^(j·2π·f_k·τ_p(θ_i)) }
 
     SOURCE 방향 θ_d에서 소리가 오면 열 i=θ_d 전체가 밝아짐.
-    srp_sum = Σ_k joint[:, i] = _srp_phat_scan 결과와 동일.
+    srp_sum = Σ_k joint[:, i]
 
     반환
     ----
     joint   : (n_active, 181) float32
     srp_sum : (181,) float32
     """
-    x1 = x1 - float(np.mean(x1))
-    x2 = x2 - float(np.mean(x2))
-    X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
-    X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
-    G  = X1 * np.conj(X2)
-    G /= (np.abs(G) + 1e-8)
-    G_m = G[_SRP_MASK]                                            # (n_active,)
-    # joint[k,i] = Re{ G_m[k] · _SRP_PHASES[i,k] }
-    # = Re{ G_m[:,None] · _SRP_PHASES.T }   shape (n_active, 181)
-    joint   = np.real(G_m[:, np.newaxis] * _SRP_PHASES.T).astype(np.float32)
+    n_freq = len(_SRP_F_M)
+    joint  = np.zeros((n_freq, HIST_BINS), dtype=np.float32)
+    for k, (i, j) in enumerate(SRP_PAIRS):
+        x1 = mics[i] - float(np.mean(mics[i]))
+        x2 = mics[j] - float(np.mean(mics[j]))
+        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
+        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
+        G  = X1 * np.conj(X2)
+        G /= (np.abs(G) + 1e-8)
+        G_m = G[_SRP_MASK]                                        # (n_active,)
+        joint += np.real(G_m[:, np.newaxis] * _SRP_PHASES_LIST[k].T).astype(np.float32)
     srp_sum = joint.sum(axis=0)                                   # (181,)
     return joint, srp_sum
 
 
-def _ml_state_update(x1: np.ndarray, x2: np.ndarray,
-                     gxx: np.ndarray, gyy: np.ndarray, gxy: np.ndarray):
-    """지수 평활로 PSD/크로스 스펙트럼 추정값을 갱신한다.
+def _ml_state_update_multi(mics: list,
+                           gxx_list: list, gyy_list: list, gxy_list: list):
+    """멀티페어 지수 평활 PSD/크로스 스펙트럼 상태 갱신.
 
     에너지 게이트와 무관하게 매 hop마다 호출해야 coherence가 항상 수렴 상태를 유지한다.
+    gxx_list / gyy_list / gxy_list: 쌍별 추정값 리스트 (len = len(SRP_PAIRS))
     """
-    x1 = x1 - float(np.mean(x1))
-    x2 = x2 - float(np.mean(x2))
-    X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_MASK]
-    X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_MASK]
-    a  = GCC_ML_ALPHA
-    gxx = a * gxx + (1.0 - a) * (X1.real**2 + X1.imag**2)
-    gyy = a * gyy + (1.0 - a) * (X2.real**2 + X2.imag**2)
-    gxy = a * gxy + (1.0 - a) * (X1 * np.conj(X2))
-    return gxx, gyy, gxy
+    a = GCC_ML_ALPHA
+    new_gxx, new_gyy, new_gxy = [], [], []
+    for k, (i, j) in enumerate(SRP_PAIRS):
+        x1 = mics[i] - float(np.mean(mics[i]))
+        x2 = mics[j] - float(np.mean(mics[j]))
+        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_MASK]
+        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_MASK]
+        new_gxx.append(a * gxx_list[k] + (1.0 - a) * (X1.real**2 + X1.imag**2))
+        new_gyy.append(a * gyy_list[k] + (1.0 - a) * (X2.real**2 + X2.imag**2))
+        new_gxy.append(a * gxy_list[k] + (1.0 - a) * (X1 * np.conj(X2)))
+    return new_gxx, new_gyy, new_gxy
 
 
-def _srp_ml_scan(x1: np.ndarray, x2: np.ndarray,
-                 gxx: np.ndarray, gyy: np.ndarray, gxy: np.ndarray):
-    """SCOT(Smoothed COherence Transform) 가중치 적용 SRP 스캔.
+def _srp_ml_scan_multi(mics: list,
+                       gxx_list: list, gyy_list: list, gxy_list: list):
+    """멀티페어 SCOT(Smoothed COherence Transform) 가중치 SRP 스캔.
 
     Knapp & Carter (1976) SCOT 가중치:
         ψ_SCOT(f) = 1 / √(G_XX(f) · G_YY(f))
         G_SCOT(f) = ψ_SCOT · G_XY(f) = |γ(f)| · e^(j∠G_XY(f))
 
     - coherence 크기(|γ|)가 가중치 → 신호 빈 강조, 노이즈 빈 억제
-    - 가중치가 항상 [0, 1] 범위 → GCC-ML처럼 발산하지 않음
-    - 환경 모델(diffuse field) 불필요 → robust
-    - 위상은 현재 프레임에서 획득, 가중치는 장기 평균 coherence
+    - 가중치가 항상 [0, 1] 범위 → 발산하지 않음
+    - 위상은 현재 프레임, 가중치는 장기 평균 coherence
 
     파라미터
     --------
-    x1, x2   : 현재 윈도우 오디오 샘플
-    gxx, gyy : (n_active,) float64  — _ml_state_update로 갱신된 PSD 추정값
-    gxy      : (n_active,) complex128 — 크로스 스펙트럼 추정값
+    mics                    : 4채널 신호 리스트
+    gxx_list / gyy_list     : 쌍별 (n_active,) float64 PSD 추정값
+    gxy_list                : 쌍별 (n_active,) complex128 크로스 스펙트럼
 
     반환
     ----
     joint   : (n_active, 181) float32
     srp_sum : (181,) float32
     """
-    # 현재 프레임 크로스 스펙트럼 (위상 소스)
-    X1 = np.fft.rfft(x1 - float(np.mean(x1)), n=_SRP_N_FFT)[_SRP_MASK]
-    X2 = np.fft.rfft(x2 - float(np.mean(x2)), n=_SRP_N_FFT)[_SRP_MASK]
-    G_cur = X1 * np.conj(X2)
+    n_freq = len(_SRP_F_M)
+    joint  = np.zeros((n_freq, HIST_BINS), dtype=np.float32)
+    for k, (i, j) in enumerate(SRP_PAIRS):
+        x1 = mics[i] - float(np.mean(mics[i]))
+        x2 = mics[j] - float(np.mean(mics[j]))
+        X1 = np.fft.rfft(x1, n=_SRP_N_FFT)[_SRP_MASK]
+        X2 = np.fft.rfft(x2, n=_SRP_N_FFT)[_SRP_MASK]
+        G_cur = X1 * np.conj(X2)
 
-    # SCOT 가중치: √(coherence²) = |γ|, 항상 [0, 1]
-    coh2 = np.abs(gxy)**2 / (gxx * gyy + 1e-12)
-    coh2 = np.clip(coh2, 0.0, 1.0)
-    w_scot = np.sqrt(coh2)          # |γ(f)|
+        coh2   = np.abs(gxy_list[k])**2 / (gxx_list[k] * gyy_list[k] + 1e-12)
+        coh2   = np.clip(coh2, 0.0, 1.0)
+        w_scot = np.sqrt(coh2)
+        G_scot = w_scot * G_cur / (np.abs(G_cur) + 1e-10)
 
-    # 현재 프레임 PHAT 위상에 SCOT 가중치 적용
-    G_scot = w_scot * G_cur / (np.abs(G_cur) + 1e-10)
-
-    joint   = np.real(G_scot[:, np.newaxis] * _SRP_PHASES.T).astype(np.float32)
+        joint += np.real(G_scot[:, np.newaxis] * _SRP_PHASES_LIST[k].T).astype(np.float32)
     srp_sum = joint.sum(axis=0)
     return joint, srp_sum
 
@@ -438,8 +467,7 @@ class JointMapWidget(QWidget):
         super().__init__()
         self.setMinimumSize(900, 230)
 
-        self._ring_a  = np.zeros(GCC_WIN, dtype=np.float32)
-        self._ring_b  = np.zeros(GCC_WIN, dtype=np.float32)
+        self._rings   = [np.zeros(GCC_WIN, dtype=np.float32) for _ in range(4)]
         self._filled  = 0
         self._hop_ctr = 0
 
@@ -451,21 +479,21 @@ class JointMapWidget(QWidget):
         self._needle_active = False
         self._rms_ema: float = 0.0
 
-        # GCC-ML 지수 평활 상태 (활성 주파수 빈 수 = len(_SRP_F_M))
+        # GCC-ML 지수 평활 상태 (쌍별, 활성 주파수 빈 수 = len(_SRP_F_M))
         n_act = len(_SRP_F_M)
-        self._gxx = np.full(n_act, 1e-6, dtype=np.float64)
-        self._gyy = np.full(n_act, 1e-6, dtype=np.float64)
-        self._gxy = np.zeros(n_act, dtype=np.complex128)
+        self._gxx_list = [np.full(n_act, 1e-6, dtype=np.float64) for _ in SRP_PAIRS]
+        self._gyy_list = [np.full(n_act, 1e-6, dtype=np.float64) for _ in SRP_PAIRS]
+        self._gxy_list = [np.zeros(n_act, dtype=np.complex128)   for _ in SRP_PAIRS]
 
-    def push_samples(self, left: np.ndarray, right: np.ndarray):
-        n = len(left)
+    def push_samples(self, mics: tuple):
+        """mics: (mic1, mic2, mic3, mic4) 채널별 샘플 배열."""
+        n = len(mics[0])
         if n == 0:
             return
 
-        self._ring_a = np.roll(self._ring_a, -n)
-        self._ring_b = np.roll(self._ring_b, -n)
-        self._ring_a[-n:] = left
-        self._ring_b[-n:] = right
+        for ch in range(4):
+            self._rings[ch] = np.roll(self._rings[ch], -n)
+            self._rings[ch][-n:] = mics[ch]
         self._filled = min(self._filled + n, GCC_WIN)
 
         if self._filled < GCC_WIN:
@@ -481,18 +509,20 @@ class JointMapWidget(QWidget):
             return
         self._hop_ctr = 0
 
-        # 에너지 게이팅
-        rms = math.sqrt(float(np.mean(self._ring_a**2 + self._ring_b**2)) / 2)
+        # 에너지 게이팅 (4채널 평균 RMS)
+        rms = math.sqrt(
+            float(np.mean(sum(self._rings[ch]**2 for ch in range(4)))) / 4
+        )
         self._rms_ema = 0.9 * self._rms_ema + 0.1 * rms   # τ ≈ 40ms
 
         # 상태 업데이트는 에너지 무관하게 항상 실행 (coherence 수렴 유지)
-        self._gxx, self._gyy, self._gxy = \
-            _ml_state_update(self._ring_a, self._ring_b,
-                             self._gxx, self._gyy, self._gxy)
+        self._gxx_list, self._gyy_list, self._gxy_list = \
+            _ml_state_update_multi(self._rings,
+                                   self._gxx_list, self._gyy_list, self._gxy_list)
 
         if rms >= ENERGY_GATE:
-            joint, srp = _srp_ml_scan(self._ring_a, self._ring_b,
-                                      self._gxx, self._gyy, self._gxy)
+            joint, srp = _srp_ml_scan_multi(self._rings,
+                                            self._gxx_list, self._gyy_list, self._gxy_list)
             self._joint_acc += np.maximum(0.0, joint)
             self._srp_acc   += np.maximum(0.0, srp)
 
@@ -580,8 +610,8 @@ class JointMapWidget(QWidget):
             p.drawText(2, y + 4, lbl)
 
         # ── 등위상선 (iso-phase contours) ──
-        # φ(f, θ) = 2π·f·d·sin(θ)/c = 상수
-        # → f = φ·c / (2π·d·sin(θ))  ≡ k / sin(θ),  k = φ·c/(2π·d)
+        # φ(f, θ) = 2π·f·Δx_max·sin(θ)/c = 상수  (최대 베이스라인 기준)
+        # → f = φ·c / (2π·Δx_max·sin(θ))  ≡ k / sin(θ),  k = φ·c/(2π·Δx_max)
         iso_contours = [
             (math.pi / 4,  QColor(80,  180, 255, 100), "π/4"),
             (math.pi / 2,  QColor(80,  230, 255, 140), "π/2"),
@@ -590,7 +620,7 @@ class JointMapWidget(QWidget):
         ]
         p.setFont(QFont("Monospace", 7))
         for phi, iso_color, iso_lbl in iso_contours:
-            k = phi * SOUND_SPEED / (2.0 * math.pi * MIC_DIST_M)
+            k = phi * SOUND_SPEED / (2.0 * math.pi * _SRP_MAX_DX)
             style = Qt.DashLine if phi < math.pi else Qt.SolidLine
             pts_pos: list[tuple[int, int]] = []
             pts_neg: list[tuple[int, int]] = []
@@ -675,15 +705,16 @@ class JointMapWidget(QWidget):
         # ── 레이블 ──
         p.setFont(QFont("Monospace", 8))
         p.setPen(QPen(QColor(110, 110, 150), 1))
+        _dx_str = "/".join(f"{dx*1000:.0f}" for dx in _SRP_DX_LIST)
         info = (f"Freq-Angle Coherence  |  {_SRP_F_M[0]:.0f}–{_SRP_F_M[-1]:.0f} Hz  |  "
-                f"lim=±{ANGLE_LIMIT:.0f}°  snr≥{NEEDLE_SNR}  d={MIC_DIST_M*100:.1f}cm")
+                f"lim=±{ANGLE_LIMIT:.0f}°  snr≥{NEEDLE_SNR}  Δx=[{_dx_str}]mm")
         fm2 = p.fontMetrics()
         p.drawText(w // 2 - fm2.horizontalAdvance(info) // 2, h - 6, info)
 
         p.setPen(QPen(QColor(0, 180, 140), 1))
-        p.drawText(ML + 4, MT + mh - 4, "← Mic A")
+        p.drawText(ML + 4, MT + mh - 4, "← Mic2")
         p.setPen(QPen(QColor(180, 100, 220), 1))
-        p.drawText(ML + mw - 55, MT + mh - 4, "Mic B →")
+        p.drawText(ML + mw - 55, MT + mh - 4, "Mic4 →")
 
 
 # ── AngleTimeWidget ────────────────────────────────────────────────────────────
@@ -707,12 +738,13 @@ class AngleTimeWidget(QWidget):
         self._needle_deg    = deg
         self._needle_active = active
 
-    def push_samples(self, left: np.ndarray, right: np.ndarray):
+    def push_samples(self, mics: tuple):
+        """mics: (mic1, mic2, mic3, mic4) 채널별 샘플 배열."""
         self._ctr += 1
         if self._ctr < _ATW_HOP:
             return
         self._ctr = 0
-        srp = _srp_phat_scan(left, right)
+        srp = _srp_phat_scan_multi(mics)
         self._buf = np.roll(self._buf, -1, axis=1)
         self._buf[:, -1] = srp
 
@@ -803,7 +835,13 @@ class AudioReader(QThread):
             try:
                 raw     = bytes(ep_in.read(USB_READ, timeout=200))
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
-                self.q.put((samples[0::2], samples[1::2]))
+                # 4채널 인터리브: [Mic1, Mic2, Mic3, Mic4, Mic1, Mic2, ...]
+                self.q.put((
+                    samples[0::4],  # Mic1  (0, -81.28 mm)  Group A Left
+                    samples[1::4],  # Mic2  (0,   0.00 mm)  Group A Right
+                    samples[2::4],  # Mic3  (+38.10 mm, 0)  Group B Left
+                    samples[3::4],  # Mic4  (+73.66 mm, 0)  Group B Right
+                ))
             except Exception:
                 pass
 
@@ -814,28 +852,39 @@ class MainWindow(QMainWindow):
     def __init__(self, q: queue.Queue):
         super().__init__()
         self.q = q
-        self.setWindowTitle("RP2040 INMP441 ×2  |  Freq-Angle Coherence Map  |  48kHz")
+        self.setWindowTitle("RP2040 INMP441 ×4  |  2 I2S Groups  |  Freq-Angle Coherence  |  48kHz")
         self.setStyleSheet("background-color: #12121c;")
 
-        self.spec_a = SpectrumWidget("Ch.A (Mic A / Left)")
-        self.spec_b = SpectrumWidget("Ch.B (Mic B / Right)")
+        self.spec_1 = SpectrumWidget("Mic1 (0,-81mm) GrpA-L")
+        self.spec_2 = SpectrumWidget("Mic2 (0,   0)  GrpA-R")
+        self.spec_3 = SpectrumWidget("Mic3 (+38mm,0) GrpB-L")
+        self.spec_4 = SpectrumWidget("Mic4 (+74mm,0) GrpB-R")
         self.doa    = JointMapWidget()
 
-        spec_row = QWidget()
-        hl = QHBoxLayout(spec_row)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(2)
-        hl.addWidget(self.spec_a, stretch=1)
-        hl.addWidget(self.spec_b, stretch=1)
+        # 스펙트럼 2×2 그리드
+        spec_top = QWidget()
+        hl_top = QHBoxLayout(spec_top)
+        hl_top.setContentsMargins(0, 0, 0, 0)
+        hl_top.setSpacing(2)
+        hl_top.addWidget(self.spec_1, stretch=1)
+        hl_top.addWidget(self.spec_2, stretch=1)
+
+        spec_bot = QWidget()
+        hl_bot = QHBoxLayout(spec_bot)
+        hl_bot.setContentsMargins(0, 0, 0, 0)
+        hl_bot.setSpacing(2)
+        hl_bot.addWidget(self.spec_3, stretch=1)
+        hl_bot.addWidget(self.spec_4, stretch=1)
 
         container = QWidget()
         vl = QVBoxLayout(container)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(2)
-        vl.addWidget(spec_row, stretch=2)
+        vl.addWidget(spec_top, stretch=2)
+        vl.addWidget(spec_bot, stretch=2)
         vl.addWidget(self.doa, stretch=5)
         self.setCentralWidget(container)
-        self.resize(800, 760)
+        self.resize(900, 960)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_frame)
@@ -844,14 +893,18 @@ class MainWindow(QMainWindow):
     def update_frame(self):
         updated = False
         while not self.q.empty():
-            left, right = self.q.get_nowait()
-            self.spec_a.push_samples(left)
-            self.spec_b.push_samples(right)
-            self.doa.push_samples(left, right)
+            mics = self.q.get_nowait()   # (mic1, mic2, mic3, mic4)
+            self.spec_1.push_samples(mics[0])
+            self.spec_2.push_samples(mics[1])
+            self.spec_3.push_samples(mics[2])
+            self.spec_4.push_samples(mics[3])
+            self.doa.push_samples(mics)
             updated = True
         if updated:
-            self.spec_a.update()
-            self.spec_b.update()
+            self.spec_1.update()
+            self.spec_2.update()
+            self.spec_3.update()
+            self.spec_4.update()
             self.doa.update()
 
 

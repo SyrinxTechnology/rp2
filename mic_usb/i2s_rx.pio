@@ -58,6 +58,9 @@ right_loop:
 //   Total = 131
 #define I2S_RX_INSTRUCTIONS_PER_FRAME 131u
 
+// Master init: SM0 drives SCK/WS (pin_sck, pin_sck+1) and reads SD_A (pin_sd).
+// Enables the SM — caller should disable it and use pio_enable_sm_mask_in_sync()
+// to start SM0 and SM1 together.
 static inline void i2s_rx_program_init(PIO pio, uint sm, uint offset,
                                         uint pin_sck, uint pin_sd,
                                         uint32_t sample_rate)
@@ -67,7 +70,7 @@ static inline void i2s_rx_program_init(PIO pio, uint sm, uint offset,
     // Side-set: SCK = pin_sck (GP2), WS = pin_sck+1 (GP3)
     sm_config_set_sideset_pins(&c, pin_sck);
 
-    // IN: SD = pin_sd (GP4)
+    // IN: SD_A = pin_sd (GP4)
     sm_config_set_in_pins(&c, pin_sd);
 
     // Left-shift, autopush at 32 bits
@@ -84,14 +87,47 @@ static inline void i2s_rx_program_init(PIO pio, uint sm, uint offset,
     // Claim and init GPIO
     pio_gpio_init(pio, pin_sck);       // SCK (GP2)
     pio_gpio_init(pio, pin_sck + 1);   // WS  (GP3)
-    pio_gpio_init(pio, pin_sd);        // SD  (GP4)
+    pio_gpio_init(pio, pin_sd);        // SD_A (GP4)
 
-    // SCK + WS = outputs; SD = input
+    // SCK + WS = outputs; SD_A = input
     pio_sm_set_consecutive_pindirs(pio, sm, pin_sck, 2, true);
     pio_sm_set_consecutive_pindirs(pio, sm, pin_sd,  1, false);
 
     // Load config and start
     pio_sm_init(pio, sm, offset, &c);
     pio_sm_set_enabled(pio, sm, true);
+}
+
+// Slave init: SM1 reads SD_B (pin_sd) only.
+// SCK/WS are already driven by SM0 — this SM does NOT take ownership of those pins.
+// Same program and clkdiv as master → runs in lockstep when started via
+// pio_enable_sm_mask_in_sync(pio, (1u<<0)|(1u<<1)) after disabling SM0.
+static inline void i2s_rx_slave_init(PIO pio, uint sm, uint offset,
+                                      uint pin_sck, uint pin_sd,
+                                      uint32_t sample_rate)
+{
+    pio_sm_config c = i2s_rx_program_get_default_config(offset);
+
+    // Side-set base must match program declaration (.side_set 2).
+    // Map to same pins as master but do NOT call pio_gpio_init() on them —
+    // GP2/GP3 remain owned by SM0, so SM1's side-set writes are suppressed.
+    sm_config_set_sideset_pins(&c, pin_sck);
+
+    // IN: SD_B = pin_sd (GP5)
+    sm_config_set_in_pins(&c, pin_sd);
+
+    sm_config_set_in_shift(&c, false, true, 32);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+
+    float div = (float)clock_get_hz(clk_sys)
+              / (float)(sample_rate * I2S_RX_INSTRUCTIONS_PER_FRAME);
+    sm_config_set_clkdiv(&c, div);
+
+    // Only init SD_B GPIO — do NOT touch GP2/GP3 (owned by SM0)
+    pio_gpio_init(pio, pin_sd);
+    pio_sm_set_consecutive_pindirs(pio, sm, pin_sd, 1, false);
+
+    pio_sm_init(pio, sm, offset, &c);
+    // Do NOT enable here — caller uses pio_enable_sm_mask_in_sync()
 }
 %}
