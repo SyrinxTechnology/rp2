@@ -8,6 +8,10 @@ __pycache__/
 *.pyc
 *.pyo
 
+# ML 학습 데이터 및 모델 (용량 큼, 별도 관리)
+data/doa_ml/
+models/
+
 # Binary outputs (keep .uf2 for reference if needed, but typically not committed)
 *.elf
 *.bin
