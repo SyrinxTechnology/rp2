@@ -36,9 +36,6 @@ ANGLE_LIMIT = 80.0
 GCC_WIN     = 512    # 공분산 추정 창 크기 (32 ms @ 16kHz)
 GCC_HOP     = 2      # 매 2 패킷(2 ms)마다 계산 → 500 Hz 업데이트
 
-# 최대 배열 개구: Mic1(-35.56mm) ~ Mic5(+33.02mm) = 68.58mm
-# 등위상선(iso-phase contour) 표시 및 MUSIC 해상도 해석에 사용
-_ARRAY_APERTURE = abs(float(MIC_POSITIONS[4, 0] - MIC_POSITIONS[0, 0]))  # 0.06858 m
 
 # ── MUSIC 파라미터 ─────────────────────────────────────────────────────────────
 # 이제 모든 마이크 1~5(인덱스 0~4)가 동일 직선(Y=0) 상에 배치되므로 수평 1D DoA에 전원 투입 가능!
@@ -513,39 +510,6 @@ class JointMapWidget(QWidget):
             p.drawLine(ML, y, ML + mw, y)
             p.setPen(QPen(QColor(140, 140, 170), 1))
             p.drawText(2, y + 4, f"{freq//1000:.0f}k")
-
-        # ── 앨리어싱 등위상선 (최장 쌍 Mic1-Mic5 기준) ──
-        # φ = π 에서 Mic1-Mic5 쌍 앨리어싱 → f(θ) = c/(2·L·sinθ) ≈ 2499Hz @ θ=30°
-        iso_contours = [
-            (3 * math.pi / 4, QColor(130, 255, 190, 130), "3π/4"),
-            (math.pi,         QColor(255, 100,  40, 200), "π(alias)"),
-        ]
-        p.setFont(QFont("Monospace", 7))
-        for phi, iso_color, iso_lbl in iso_contours:
-            k = phi * SOUND_SPEED / (2.0 * math.pi * _ARRAY_APERTURE)
-            style = Qt.SolidLine if phi >= math.pi else Qt.DashLine
-            pts_pos: list[tuple[int, int]] = []
-            pts_neg: list[tuple[int, int]] = []
-            for th_deg in np.arange(0.5, 82.0, 0.3):
-                sin_t = math.sin(math.radians(th_deg))
-                f_iso = k / sin_t
-                if f_iso > f_hi or f_iso < f_lo:
-                    continue
-                x_r = int(ML + ( th_deg + 90) / 180.0 * mw)
-                x_l = int(ML + (-th_deg + 90) / 180.0 * mw)
-                fy  = 1.0 - (f_iso - f_lo) / (f_hi - f_lo)
-                y   = int(MT + fy * mh)
-                pts_pos.append((x_r, y))
-                pts_neg.append((x_l, y))
-            if not pts_pos:
-                continue
-            p.setPen(QPen(iso_color, 1, style))
-            for pts in (pts_pos, pts_neg):
-                for i in range(len(pts) - 1):
-                    p.drawLine(pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1])
-            lx, ly = pts_pos[0]
-            p.setPen(QPen(iso_color, 1))
-            p.drawText(lx + 2, max(MT + 9, ly - 2), iso_lbl)
 
         # ── 탐지각 한계 수직선 ──
         for lim in (ANGLE_LIMIT, -ANGLE_LIMIT):
