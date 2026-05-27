@@ -21,15 +21,20 @@ SAMPLE_RATE      = 16000
 BUF_SAMPLES      = 16
 USB_READ         = BUF_SAMPLES * 5 * 2
 PITCH            = 0.00254
-MIC_POSITIONS    = np.array([[-15,-16],[-15,+16],[0,+16],[+14,+16],[+67,+16]], dtype=float) * PITCH
-# Mic4-Mic5(97mm) 만 Mic5 쌍으로 사용: 97mm는 4kHz 그레이팅 로브가 -22°~-90° 범위
-# Mic2-Mic5(170mm), Mic3-Mic5(132mm)는 4kHz에서 로브가 0° 근처에 생겨 제외
-SRP_PAIRS        = [(1,2),(1,3),(2,3),(3,4)]
+MIC_POSITIONS    = np.array([
+    [ -14,    0],  # Mic1  (-35.56,   0.00 mm)
+    [  -7,    0],  # Mic2  (-17.78,   0.00 mm)
+    [   0,    0],  # Mic3  (  0.00,   0.00 mm)  Group B Left  ← 중앙 원점
+    [  +7,    0],  # Mic4  (+17.78,   0.00 mm)
+    [ +13,    0],  # Mic5  (+33.02,   0.00 mm)
+], dtype=float) * PITCH
+# SRP 쌍: 모든 인접 쌍 + 일부 해상도 보강용 징검다리 쌍 활용 (공간 앨리어싱이 없도록 구성)
+SRP_PAIRS        = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 2), (1, 3), (2, 4)]
 SOUND_SPEED      = 343.0
 GCC_WIN          = 512
 GCC_HOP          = 2
 SRP_F_LO         = 300.0   # Hz — 절대 하한
-SRP_F_HI         = 4000.0  # Hz — 짧은 쌍 기준 절대 상한
+SRP_F_HI         = 4000.0  # Hz — 절대 상한 (짧은 쌍 기준)
 HIST_BINS        = 181
 ENERGY_GATE      = 6.0
 NEEDLE_SNR       = 1.5
@@ -80,7 +85,7 @@ def find_peak(srp: np.ndarray):
         a, b, c = float(srp[i-1]), float(srp[i]), float(srp[i+1])
         d = a - 2*b + c
         if abs(d) > 1e-10:
-            frac = float(np.clip(0.5 * (a - c) / d, -0.5, 0.5))
+            frac = float(max(-0.5, min(0.5, 0.5 * (a - c) / d)))
     deg = (i + frac) - 90.0
     return deg, snr
 

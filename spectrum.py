@@ -21,16 +21,15 @@ USB_READ     = BUF_SAMPLES * 5 * 2   # 160 bytes (5ch × 2 bytes × 16 samples)
 # 좌표 단위: 빵판 1칸 = 2.54 mm
 PITCH         = 0.00254
 MIC_POSITIONS = np.array([
-    [ -15,  -16],  # Mic1  (-38.10, -40.64 mm)  Group A Left
-    [ -15,  +16],  # Mic2  (-38.10, +40.64 mm)  Group A Right
-    [   0,  +16],  # Mic3  (  0.00, +40.64 mm)  Group B Left   ← 기판1 중앙 원점
-    [ +14,  +16],  # Mic4  (+35.56, +40.64 mm)  Group B Right
-    [ +67,  +16],  # Mic5  (+170.18,+40.64 mm)  Group C Left
+    [ -14,    0],  # Mic1  (-35.56,   0.00 mm)
+    [  -7,    0],  # Mic2  (-17.78,   0.00 mm)
+    [   0,    0],  # Mic3  (  0.00,   0.00 mm)  Group B Left  ← 중앙 원점
+    [  +7,    0],  # Mic4  (+17.78,   0.00 mm)
+    [ +13,    0],  # Mic5  (+33.02,   0.00 mm)
 ], dtype=float) * PITCH
 
-# SRP 쌍: 단거리 3쌍(Mic2-Mic3, Mic2-Mic4, Mic3-Mic4) + 장거리 1쌍(Mic4-Mic5), 총 4쌍
-# Mic5 위치(+67 홀, 170mm): MUSIC 어퍼처 208mm (Mic2–Mic5)
-SRP_PAIRS = [(1, 2), (1, 3), (2, 3), (3, 4)]
+# SRP 쌍: 모든 인접 쌍 + 해상도 보강용 징검다리 쌍 활용 (공간 앨리어싱 없는 대역 최대 사용)
+SRP_PAIRS = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 2), (1, 3), (2, 4)]
 
 SOUND_SPEED = 343.0
 
@@ -38,38 +37,28 @@ SOUND_SPEED = 343.0
 _SRP_MAX_DX = max(
     abs(float(MIC_POSITIONS[j, 0] - MIC_POSITIONS[i, 0]))
     for i, j in SRP_PAIRS
-)   # Mic4–Mic5 = 134.62 mm
-MAX_LAG     = int(math.ceil(_SRP_MAX_DX / SOUND_SPEED * SAMPLE_RATE))  # ≈ 7
+)   # Mic1–Mic3 / Mic2-Mic4 = 35.56 mm
+MAX_LAG     = int(math.ceil(_SRP_MAX_DX / SOUND_SPEED * SAMPLE_RATE))  # ≈ 2
 
-# 물리적 탐지각 한계
-# τ_max = Δx_max/c × fs  → ±90° 이론 최대
-# MAX_LAG - 1 샘플 마진 적용 시의 최대 각도
-_TAU_MAX_F  = _SRP_MAX_DX * SAMPLE_RATE / SOUND_SPEED
-ANGLE_LIMIT = math.degrees(math.asin(min(1.0, (MAX_LAG - 1) / _TAU_MAX_F)))
+# 물리적 탐지각 한계 (선형 배열 지향 특성 및 빵판 실측 감도 기반 80도 제한)
+ANGLE_LIMIT = 80.0
 
 GCC_WIN     = 512    # GCC 창 크기 (32 ms @ 16kHz) — 고속 물체 추적용
 GCC_HOP     = 2      # 매 2 패킷(2 ms)마다 GCC 계산 → 500 Hz 업데이트
 MAX_TRACKS  = 1      # 동시 추적 음원 수
 
 # 주파수 마스크: 절대 하한/상한 + 쌍별 aliasing 상한 적용
-# 짧은 쌍(38mm): 300~4000Hz (aliasing 없음)
-# Mic5 쌍(224mm): SRP에서는 제외, MUSIC에서만 사용
 SRP_F_LO = 300.0   # Hz — 절대 하한
 SRP_F_HI = 4000.0  # Hz — 절대 상한 (짧은 쌍 기준)
 
 # ── MUSIC 파라미터 ─────────────────────────────────────────────────────────────
-# Mic2, Mic3, Mic4 (인덱스 1-3): 모두 Y=+40.64mm, 어퍼처 73.66mm
-# Mic1: Y=-40.64mm 별도 행 → 수평 1D DoA에서 제외
-# Mic5: 포함 시 Mic2-Mic5 간격 208mm → f_alias=824Hz (전 대역의 86% 앨리어싱)
-#        제외 후 최대 간격 Mic2-Mic4=73.7mm → f_alias=2328Hz (상한 이하 전 구간 클린)
-#
-# 유효 분해능(f_hi × D):
-#   Mic5 포함: 824Hz × 208mm = 171,392  (앨리어싱 한계에서 막힘)
-#   Mic5 제외: 2200Hz × 73.7mm = 162,052  (동등, 앨리어싱 없음)
-MUSIC_MICS      = [1, 2, 3]     # Mic2, Mic3, Mic4
+# 이제 모든 마이크 1~5(인덱스 0~4)가 동일 직선(Y=0) 상에 배치되므로 수평 1D DoA에 전원 투입 가능!
+# 인접 간격이 6~7칸(15~18mm)으로 매우 조밀하여 4000Hz까지 공간 앨리어싱이 전혀 발생하지 않음.
+# 5개 채널을 모두 사용하여 공간 해상도 극대화.
+MUSIC_MICS      = [0, 1, 2, 3, 4]     # Mic1, Mic2, Mic3, Mic4, Mic5
 MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
 MUSIC_F_LO      = 300.0         # Hz — 하한
-MUSIC_F_HI      = 2200.0        # Hz — Mic2-Mic4 앨리어싱 한계(2328Hz)의 5% 마진
+MUSIC_F_HI      = 4000.0        # Hz — 인접 마이크 앨리어싱 한계(9.6kHz)보다 훨씬 낮아 안전함
 MUSIC_COV_ALPHA = 0.85          # EMA 감쇠 (τ ≈ 13ms @ 500Hz 업데이트)
 MUSIC_NORM      = True          # True: NormMUSIC (주파수별 정규화 후 합산, 톤 잡음에 강건)
                                 # False: 일반 MUSIC (단순 합산)
@@ -148,9 +137,9 @@ _MU_A = np.exp(
 ).astype(np.complex64)
 
 # ── Elevation (앙각) 사전 계산 ────────────────────────────────────────────────
-# Mic1(idx 0, Y=-40.64mm) - Mic2(idx 1, Y=+40.64mm): 수직 쌍, 동일 X=-38.1mm
-# dy=81.28mm, f_alias=343/(2×0.08128)=2110Hz → 95% 마진 적용
-EL_DY      = abs(float(MIC_POSITIONS[1, 1] - MIC_POSITIONS[0, 1]))  # 0.08128 m
+# 이제 모든 마이크가 Y=0 동일선상에 있어 수직 쌍이 존재하지 않으므로,
+# ZeroDivisionError 방지를 위해 dummy 값을 설정하고 내부 처리를 비활성화함.
+EL_DY      = 0.08128                                                # Dummy Y-distance
 EL_F_HI    = SOUND_SPEED / (2.0 * EL_DY) * 0.95                     # ≈ 2005 Hz
 _EL_FMASK  = (_SRP_FREQS >= SRP_F_LO) & (_SRP_FREQS <= EL_F_HI)
 _EL_F_M    = _SRP_FREQS[_EL_FMASK]                                  # (N_el,)
@@ -197,7 +186,7 @@ def _find_peaks_srp(srp: np.ndarray, n_peaks: int = 1, min_sep: int = 15) -> lis
             a, b, c = float(srp[i-1]), float(srp[i]), float(srp[i+1])
             denom = a - 2*b + c
             if abs(denom) > 1e-10:
-                frac = float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+                frac = float(max(-0.5, min(0.5, 0.5 * (a - c) / denom)))
         out.append((i + frac, h))
         work[max(0, i - min_sep): min(len(work), i + min_sep + 1)] = -np.inf
     return out
@@ -370,7 +359,7 @@ class SpectrumWidget(QWidget):
         bin_w = max(1, pw // self.n_bins)
         for i in range(self.n_bins):
             x     = mx + int(i / self.n_bins * pw)
-            db    = float(np.clip(self.mag_db[i], db_min, db_max))
+            db    = float(max(db_min, min(db_max, self.mag_db[i])))
             bar_h = int((db_max - db) / (db_max - db_min) * ph)
             p.drawRect(x, my + ph - bar_h, bin_w - 1, bar_h)
 
@@ -378,8 +367,8 @@ class SpectrumWidget(QWidget):
         for i in range(self.n_bins - 1):
             x1 = mx + int(i / self.n_bins * pw)
             x2 = mx + int((i + 1) / self.n_bins * pw)
-            y1 = my + int((db_max - float(np.clip(self.peak_db[i],   db_min, db_max))) / (db_max - db_min) * ph)
-            y2 = my + int((db_max - float(np.clip(self.peak_db[i+1], db_min, db_max))) / (db_max - db_min) * ph)
+            y1 = my + int((db_max - float(max(db_min, min(db_max, self.peak_db[i])))) / (db_max - db_min) * ph)
+            y2 = my + int((db_max - float(max(db_min, min(db_max, self.peak_db[i+1])))) / (db_max - db_min) * ph)
             p.drawLine(x1, y1, x2, y2)
 
         p.setPen(QPen(QColor(200, 200, 210), 1))
@@ -480,15 +469,8 @@ class JointMapWidget(QWidget):
                 music_spec /= spec_max   # [0, 1] 정규화
             self._music_acc += music_spec  # 감쇠는 위 HIST_DECAY에서 처리
 
-            # 앙각 GCC-PHAT (Mic1-Mic2 수직 쌍)
-            x1_el = self._rings[0] - float(np.mean(self._rings[0]))
-            x2_el = self._rings[1] - float(np.mean(self._rings[1]))
-            X1_el = np.fft.rfft(x1_el, n=_SRP_N_FFT)
-            X2_el = np.fft.rfft(x2_el, n=_SRP_N_FFT)
-            G_el  = X1_el * np.conj(X2_el)
-            G_el /= (np.abs(G_el) + 1e-8)
-            el_srp = np.real(_EL_PHASES @ G_el[_EL_FMASK]).astype(np.float32)
-            self._el_acc += np.maximum(0.0, el_srp)
+            # 앙각 GCC-PHAT (선형 배열이므로 수직 계산 스킵)
+            pass
 
         # 방위각 바늘: MUSIC 누적 피크
         peaks = _find_peaks_srp(self._music_acc, n_peaks=1)
@@ -503,18 +485,8 @@ class JointMapWidget(QWidget):
         else:
             self._needle_active = False
 
-        # 앙각 바늘: 수직 GCC-PHAT 누적 피크
-        el_peaks = _find_peaks_srp(self._el_acc, n_peaks=1)
-        if el_peaks:
-            eb, eh = el_peaks[0]
-            el_snr = eh / (float(np.mean(self._el_acc)) + 1e-8)
-            if el_snr >= NEEDLE_SNR:
-                self._el_deg    = _bin_to_angle(eb)
-                self._el_active = True
-            else:
-                self._el_active = False
-        else:
-            self._el_active = False
+        # 앙각 바늘: 선형 배열이므로 앙각 추정 비활성화
+        self._el_active = False
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -543,12 +515,12 @@ class JointMapWidget(QWidget):
             norm = self._joint_acc
 
         # 신호 에너지에 따라 밝기 조절: 조용할 때 → 검정, 클 때 → 최대 밝기
-        energy_gain = float(np.clip(math.tanh(self._rms_ema / BRIGHTNESS_REF), 0.0, 1.0))
+        energy_gain = float(max(0.0, min(1.0, math.tanh(self._rms_ema / BRIGHTNESS_REF))))
         norm = (norm * energy_gain).astype(np.float32)
 
         # 탐지각 한계 밖은 어둡게
-        lim_lo = int(np.clip(90 - ANGLE_LIMIT, 0, 180))
-        lim_hi = int(np.clip(90 + ANGLE_LIMIT, 0, 180))
+        lim_lo = int(max(0, min(180, 90 - ANGLE_LIMIT)))
+        lim_hi = int(max(0, min(180, 90 + ANGLE_LIMIT)))
         mask_cols = np.zeros(HIST_BINS, dtype=np.float32)
         mask_cols[lim_lo:lim_hi + 1] = 1.0
         norm *= mask_cols[np.newaxis, :]   # 한계 밖 = 0
@@ -677,8 +649,7 @@ class JointMapWidget(QWidget):
             p.setFont(QFont("Monospace", 15, QFont.Bold))
             p.setPen(QPen(NEEDLE_COLOR, 1))
             fm = p.fontMetrics()
-            lx = int(np.clip(ax - fm.horizontalAdvance(s) // 2,
-                             ML, ML + mw - fm.horizontalAdvance(s)))
+            lx = int(max(ML, min(ML + mw - fm.horizontalAdvance(s), ax - fm.horizontalAdvance(s) // 2)))
             p.drawText(lx, MT + 16, s)
 
         # ── 앙각 표시 ──
@@ -701,9 +672,9 @@ class JointMapWidget(QWidget):
         p.drawText(w // 2 - fm2.horizontalAdvance(info) // 2, h - 6, info)
 
         p.setPen(QPen(QColor(0, 180, 140), 1))
-        p.drawText(ML + 4, MT + mh - 4, "← Mic2")
+        p.drawText(ML + 4, MT + mh - 4, "← Mic1")
         p.setPen(QPen(QColor(180, 100, 220), 1))
-        p.drawText(ML + mw - 55, MT + mh - 4, "Mic4 →")
+        p.drawText(ML + mw - 55, MT + mh - 4, "Mic5 →")
 
 
 # ── AzElWidget ─────────────────────────────────────────────────────────────────
@@ -870,11 +841,11 @@ class AudioReader(QThread):
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
                 # 5채널 인터리브: [Mic1, Mic2, Mic3, Mic4, Mic5, Mic1, ...]
                 self.q.put((
-                    samples[0::5],  # Mic1  (-38.10, -40.64 mm)  Group A Left
-                    samples[1::5],  # Mic2  (-38.10, +40.64 mm)  Group A Right
-                    samples[2::5],  # Mic3  (  0.00, +40.64 mm)  Group B Left
-                    samples[3::5],  # Mic4  (+35.56, +40.64 mm)  Group B Right
-                    samples[4::5],  # Mic5  (+170.18,+40.64 mm)  Group C Left
+                    samples[0::5],  # Mic1  (-35.56 mm, y=0)  Group A Left
+                    samples[1::5],  # Mic2  (-17.78 mm, y=0)  Group A Right
+                    samples[2::5],  # Mic3  (  0.00 mm, y=0)  Group B Left  [origin]
+                    samples[3::5],  # Mic4  (+17.78 mm, y=0)  Group B Right
+                    samples[4::5],  # Mic5  (+33.02 mm, y=0)  Group C Left
                 ))
             except Exception:
                 pass
@@ -889,11 +860,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("RP2040 INMP441 ×5  |  3 I2S Groups  |  Freq-Angle Coherence  |  16kHz")
         self.setStyleSheet("background-color: #12121c;")
 
-        self.spec_1 = SpectrumWidget("Mic1 (-38,-41mm) GrpA-L")
-        self.spec_2 = SpectrumWidget("Mic2 (-38,+41mm) GrpA-R")
-        self.spec_3 = SpectrumWidget("Mic3 (  0,+41mm) GrpB-L [origin]")
-        self.spec_4 = SpectrumWidget("Mic4 (+36,+41mm) GrpB-R")
-        self.spec_5 = SpectrumWidget("Mic5 (+170,+41mm) GrpC-L")
+        self.spec_1 = SpectrumWidget("Mic1 (-35.6mm, y=0) GrpA-L")
+        self.spec_2 = SpectrumWidget("Mic2 (-17.8mm, y=0) GrpA-R")
+        self.spec_3 = SpectrumWidget("Mic3 (  0.0mm, y=0) GrpB-L [origin]")
+        self.spec_4 = SpectrumWidget("Mic4 (+17.8mm, y=0) GrpB-R")
+        self.spec_5 = SpectrumWidget("Mic5 (+33.0mm, y=0) GrpC-L")
         self.doa    = JointMapWidget()
         self.azel   = AzElWidget()
 
