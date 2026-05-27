@@ -69,8 +69,11 @@ MUSIC_MICS      = [0, 1, 2, 3, 4]     # Mic1, Mic2, Mic3, Mic4, Mic5
 MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
 MUSIC_F_LO      = 300.0         # Hz — 하한
 MUSIC_F_HI      = 4000.0        # Hz — 인접 마이크 앨리어싱 한계(9.6kHz)보다 훨씬 낮아 안전함
-MUSIC_COV_ALPHA = 0.98          # EMA 감쇠 (τ = -1/ln(α)/update_rate ≈ 100ms @ 500Hz → ~50 유효 스냅샷)
-                                # 0.85이면 τ≈13ms → 스냅샷≈6개 (M=5 대비 부족). 0.98 권장 (Schmidt 1986 기준 N>10M).
+MUSIC_COV_ALPHA = 0.97          # EMA 감쇠 (τ = -1/ln(α)/update_rate ≈ 65ms @ 500Hz)
+                                # N_SNAP=2 세그먼트 × 65ms/2ms = 65 유효 스냅샷 (Schmidt 1986 기준 N>10M=50 ✓)
+                                # 0.85: τ≈13ms, 단일 스냅샷 → 6개 (부족)
+                                # 0.98: τ≈100ms, 단일 스냅샷 → 50개 (느린 추적)
+                                # 0.97 + N_SNAP=2: τ≈65ms → 65개 + 빠른 추적 (균형)
 MUSIC_NORM      = True          # True: NormMUSIC (주파수별 정규화 후 합산, 톤 잡음에 강건)
                                 # False: 일반 MUSIC (단순 합산)
 MUSIC_DIAG_LOAD = 0.01          # 대각 로딩 비율: δ = MUSIC_DIAG_LOAD × tr(R)/M 를 대각에 추가
@@ -133,6 +136,13 @@ _SRP_PAIR_SUBMASK_LIST: list = [_mask_k[_SRP_MASK] for _mask_k in _SRP_FMASK_LIS
 # 주파수 서브샘플링: 매 _MU_FREQ_STRIDE 번째 빈만 사용.
 # N_F: 237(stride=1) → 79(stride=3).  DoA 피크 위치는 주파수 합산 후 불변.
 _MU_FREQ_STRIDE = 3
+
+# 멀티 스냅샷: GCC_WIN(512샘플)을 N_SNAP 개 비겹침 세그먼트로 분할 (표준 샘플 공분산 근사)
+# 세그먼트당 256샘플(16ms), 주파수 해상도 62.5Hz — 목소리 조화파(f₀≈150Hz) 충분히 분리
+# 각 업데이트에 N_SNAP개의 독립 스냅샷 → EMA 동일 α 대비 N_SNAP배 통계 품질
+_MU_N_SNAP  = 2
+_MU_SEG_LEN = GCC_WIN // _MU_N_SNAP                         # 256 samples
+_MU_SEG_WIN = np.hanning(_MU_SEG_LEN).astype(np.float32)    # 세그먼트 전용 Hann 윈도우
 
 _base_idx  = np.where((_SRP_FREQS >= MUSIC_F_LO) & (_SRP_FREQS <= MUSIC_F_HI))[0]
 _MU_FMASK  = np.zeros(len(_SRP_FREQS), dtype=bool)
@@ -493,16 +503,23 @@ class JointMapWidget(QWidget):
             self._joint_acc += joint
             self._srp_acc   += srp
 
-            # MUSIC 공분산 EMA 갱신 (Hann 윈도우 적용으로 스펙트럼 누설 감소)
-            X_all = np.array([
-                np.fft.rfft(
-                    (self._rings[i] - float(np.mean(self._rings[i]))) * _SRP_WIN,
-                    n=_SRP_N_FFT,
-                )
-                for i in MUSIC_MICS
-            ])                                               # (M, N_FFT//2+1)
-            Xf = X_all[:, _MU_FMASK].T                      # (N_F, M)
-            dR = Xf[:, :, np.newaxis] * np.conj(Xf[:, np.newaxis, :])  # (N_F, M, M)
+            # MUSIC 공분산 EMA 갱신 — 멀티 세그먼트 표준 샘플 공분산 근사
+            # GCC_WIN(512샘플)을 _MU_N_SNAP=2 개 비겹침 세그먼트로 분할해
+            # 업데이트당 N_SNAP개의 독립 스냅샷을 얻는 표준 방식.
+            dR = np.zeros((_MU_NF, _MU_M, _MU_M), dtype=complex)
+            for _s in range(_MU_N_SNAP):
+                _sl = slice(_s * _MU_SEG_LEN, (_s + 1) * _MU_SEG_LEN)
+                X_seg = np.array([
+                    np.fft.rfft(
+                        (self._rings[i][_sl]
+                         - float(np.mean(self._rings[i][_sl]))) * _MU_SEG_WIN,
+                        n=_SRP_N_FFT,
+                    )
+                    for i in MUSIC_MICS
+                ])                                           # (M, N_FFT//2+1)
+                Xf_seg = X_seg[:, _MU_FMASK].T              # (N_F, M)
+                dR += Xf_seg[:, :, np.newaxis] * np.conj(Xf_seg[:, np.newaxis, :])
+            dR /= _MU_N_SNAP                                 # (N_F, M, M) 평균
             self._R_music = (MUSIC_COV_ALPHA * self._R_music
                              + (1.0 - MUSIC_COV_ALPHA) * dR)
 
