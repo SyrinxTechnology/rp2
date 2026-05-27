@@ -67,7 +67,10 @@ SRP_F_HI = 4000.0  # Hz — 절대 상한 (짧은 쌍 기준)
 # 5개 채널을 모두 사용하여 공간 해상도 극대화.
 MUSIC_MICS      = [0, 1, 2, 3, 4]     # Mic1, Mic2, Mic3, Mic4, Mic5
 MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
-MUSIC_F_LO      = 300.0         # Hz — 하한
+MUSIC_F_LO      = 2000.0        # Hz — 하한. L/λ ≥ 0.4 조건 (L=68.58mm @ 2kHz → 0.4λ).
+                                # 300Hz 기준 L/λ=0.06 → 배열 개구 대비 파장이 너무 커 고유값 분해 실패.
+                                # 1500Hz 미만 빈 77개가 0° 방향으로 편향된 의사스펙트럼을 만들어 MUSIC 오염.
+                                # 2000~4000Hz: 129빈 모두 L/λ ≥ 0.4 → 초해상도 동작 가능.
 MUSIC_F_HI      = 4000.0        # Hz — 인접 마이크 앨리어싱 한계(9.6kHz)보다 훨씬 낮아 안전함
 MUSIC_COV_ALPHA = 0.97          # EMA 감쇠 (τ = -1/ln(α)/update_rate ≈ 65ms @ 500Hz)
                                 # N_SNAP=2 세그먼트 × 65ms/2ms = 65 유효 스냅샷 (Schmidt 1986 기준 N>10M=50 ✓)
@@ -533,11 +536,16 @@ class JointMapWidget(QWidget):
             # 앙각 GCC-PHAT (선형 배열이므로 수직 계산 스킵)
             pass
 
-        # 방위각 바늘: MUSIC 누적 피크
-        peaks = _find_peaks_srp(self._music_acc, n_peaks=1)
+        # 방위각 바늘: SRP-PHAT 누적 피크
+        # SRP-PHAT은 주파수 도메인에서 연속 위상 정합 → sub-sample TDOA도 편향 없음.
+        # MUSIC은 L/λ ≥ ~0.5가 필요한 초해상도이지만, 68.58mm 개구에서 1~2kHz 이하는
+        # 조향벡터가 거의 동일해 고유값 분해 결과가 0° 쪽으로 편향됨.
+        # SRP-PHAT은 잔향(공간 유색 잡음) 환경에서도 PHAT 정규화로 강건하게 동작.
+        srp_pos = self._srp_acc - float(self._srp_acc.min())  # 음수 제거 (shift only)
+        peaks = _find_peaks_srp(srp_pos, n_peaks=1)
         if peaks:
             b, h = peaks[0]
-            snr = h / (float(np.mean(self._music_acc)) + 1e-8)
+            snr = h / (float(np.mean(srp_pos)) + 1e-8)
             if snr >= NEEDLE_SNR:
                 self._needle_deg    = _bin_to_angle(b)
                 self._needle_active = True
