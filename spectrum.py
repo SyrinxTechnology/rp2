@@ -71,6 +71,8 @@ MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
 MUSIC_F_LO      = 300.0         # Hz — 하한
 MUSIC_F_HI      = 2200.0        # Hz — Mic2-Mic4 앨리어싱 한계(2328Hz)의 5% 마진
 MUSIC_COV_ALPHA = 0.85          # EMA 감쇠 (τ ≈ 13ms @ 500Hz 업데이트)
+MUSIC_NORM      = True          # True: NormMUSIC (주파수별 정규화 후 합산, 톤 잡음에 강건)
+                                # False: 일반 MUSIC (단순 합산)
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
@@ -227,6 +229,11 @@ def music_broadband(R: np.ndarray) -> np.ndarray:
     조향벡터 원소 크기가 1이므로 ||a||^2 = M (항등식).
     노이즈 벡터 M-K=3개 대신 신호 벡터 K=1개만 계산하므로
     핵심 matmul 연산량이 (M-K)/K = 3× 감소.
+
+    NormMUSIC (MUSIC_NORM=True):
+        각 주파수의 의사스펙트럼을 max로 정규화 후 합산.
+        강한 톤 잡음이 한 주파수 빈에서 합계를 지배하는 문제 완화.
+        Ref: LCAV pyroomacoustics NormMUSIC (Sarradj et al.)
     """
     K = MUSIC_N_SRC
     # 배치 고유값 분해: eigh는 Hermitian 전용, 열이 오름차순 고유값에 대응
@@ -242,7 +249,12 @@ def music_broadband(R: np.ndarray) -> np.ndarray:
 
     # noise power = M - signal power (수치 오차로 음수 방지)
     denom = np.maximum(0.0, _MU_M - sig_pow)             # (N_F, 181)
-    return (1.0 / (denom + 1e-10)).sum(axis=0)           # (181,)  float64
+    spec  = 1.0 / (denom + 1e-10)                        # (N_F, 181)
+
+    if MUSIC_NORM:
+        # 주파수별 max 정규화 후 합산 — NormMUSIC
+        spec /= spec.max(axis=1, keepdims=True) + 1e-10
+    return spec.sum(axis=0)                              # (181,)
 
 
 def _srp_joint_scan_multi(mics: list):
