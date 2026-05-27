@@ -600,34 +600,28 @@ class MainWindow(QMainWindow):
         self.spec_5 = SpectrumWidget("Mic5 (+33.0mm, y=0) GrpC-L")
         self.doa    = JointMapWidget()
 
-        # 스펙트럼 3×2 그리드
+        # 스펙트럼: 1행 Mic1·2·3, 2행 Mic4·5
         spec_top = QWidget()
         hl_top = QHBoxLayout(spec_top)
         hl_top.setContentsMargins(0, 0, 0, 0)
         hl_top.setSpacing(2)
         hl_top.addWidget(self.spec_1, stretch=1)
         hl_top.addWidget(self.spec_2, stretch=1)
-
-        spec_mid = QWidget()
-        hl_mid = QHBoxLayout(spec_mid)
-        hl_mid.setContentsMargins(0, 0, 0, 0)
-        hl_mid.setSpacing(2)
-        hl_mid.addWidget(self.spec_3, stretch=1)
-        hl_mid.addWidget(self.spec_4, stretch=1)
+        hl_top.addWidget(self.spec_3, stretch=1)
 
         spec_bot = QWidget()
         hl_bot = QHBoxLayout(spec_bot)
         hl_bot.setContentsMargins(0, 0, 0, 0)
         hl_bot.setSpacing(2)
+        hl_bot.addWidget(self.spec_4, stretch=1)
         hl_bot.addWidget(self.spec_5, stretch=1)
-        hl_bot.addStretch(1)   # 나머지 행과 동일한 반폭
+        hl_bot.addStretch(1)   # 3분의 1 빈 칸 — 위 행과 폭 통일
 
         container = QWidget()
         vl = QVBoxLayout(container)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(2)
         vl.addWidget(spec_top, stretch=2)
-        vl.addWidget(spec_mid, stretch=2)
         vl.addWidget(spec_bot, stretch=2)
         vl.addWidget(self.doa, stretch=5)
         self.setCentralWidget(container)
