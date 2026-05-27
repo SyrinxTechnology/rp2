@@ -246,7 +246,7 @@ class SpectrumWidget(QWidget):
     def __init__(self, label: str):
         super().__init__()
         self.label = label
-        self.setMinimumSize(900, 120)
+        self.setMinimumSize(280, 120)
 
         self.freqs      = np.fft.rfftfreq(FFT_SIZE, d=1.0 / SAMPLE_RATE)
         self.n_bins     = len(self.freqs)
@@ -345,7 +345,7 @@ class JointMapWidget(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(900, 230)
+        self.setMinimumSize(860, 230)
 
         self._rings   = [np.zeros(GCC_WIN, dtype=np.float32) for _ in range(5)]
         self._filled  = 0
