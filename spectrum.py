@@ -426,9 +426,10 @@ class JointMapWidget(QWidget):
             # MUSIC 의사스펙트럼: per-bin(히트맵) + summed(바늘)
             spec_per_bin, spec_sum = music_broadband(self._R_music)
 
-            # 히트맵용: 각 빈을 자기 최대값으로 정규화 후 누적
-            bin_max = spec_per_bin.max(axis=1, keepdims=True).clip(min=1e-10)
-            self._music_joint += spec_per_bin / bin_max
+            # 히트맵용: ev_weight 가중 NormMUSIC 그대로 누적
+            # spec_per_bin = NormMUSIC × ev_weight 이므로 bin_max = ev_weight × 1.0,
+            # 나누면 ev_weight 소거 → 잡음 빈도 신호 빈과 동일 밝기로 누적되는 버그.
+            self._music_joint += spec_per_bin
 
             # 바늘용: 전체 합산 스펙트럼 정규화 후 누적
             s_max = float(spec_sum.max())
