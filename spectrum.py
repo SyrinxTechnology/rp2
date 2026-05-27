@@ -515,6 +515,7 @@ class JointMapWidget(QWidget):
             p.drawText(x - fm.horizontalAdvance(lbl) // 2, MT - 5, lbl)
 
         # ── 주파수 축 ──
+        p.setFont(QFont("Monospace", 8))
         for freq in (2000, 2500, 3000, 3500, 4000):
             if freq < f_lo or freq > f_hi:
                 continue
@@ -522,10 +523,17 @@ class JointMapWidget(QWidget):
             idx  = min(idx, len(_MU_FVEC) - 1)
             frac = 1.0 - idx / max(len(_MU_FVEC) - 1, 1)
             y    = int(MT + frac * mh)
+            lbl  = f"{freq/1000:g}k"   # 2k / 2.5k / 3k / 3.5k / 4k
+            # 수평 격자선
             p.setPen(QPen(QColor(80, 80, 110, 120), 1, Qt.DashLine))
             p.drawLine(ML, y, ML + mw, y)
-            p.setPen(QPen(QColor(140, 140, 170), 1))
-            p.drawText(2, y + 4, f"{freq//1000:.0f}k")
+            # 왼쪽 눈금 tick + 라벨
+            p.setPen(QPen(QColor(160, 160, 190), 1))
+            p.drawLine(ML - 4, y, ML, y)
+            fm3 = p.fontMetrics()
+            p.drawText(ML - 6 - fm3.horizontalAdvance(lbl), y + 4, lbl)
+            # 오른쪽 눈금 tick
+            p.drawLine(ML + mw, y, ML + mw + 4, y)
 
         # ── 탐지각 한계 수직선 ──
         for lim in (ANGLE_LIMIT, -ANGLE_LIMIT):
