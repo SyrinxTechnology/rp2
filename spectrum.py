@@ -28,8 +28,18 @@ MIC_POSITIONS = np.array([
     [ +13,    0],  # Mic5  (+33.02,   0.00 mm)
 ], dtype=float) * PITCH
 
-# SRP 쌍: 모든 인접 쌍 + 해상도 보강용 징검다리 쌍 활용 (공간 앨리어싱 없는 대역 최대 사용)
-SRP_PAIRS = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 2), (1, 3), (2, 4)]
+# SRP 쌍: 목소리 TDOA 해상도 확보를 위해 dx ≥ 33mm 쌍만 사용.
+#   목소리(조화파)에서 짧은 쌍(17.78mm)은 30° TDOA ≈ 0.42 sample → GCC 피크가 lag=0으로 스냅,
+#   SRP 합산을 0° 쪽으로 편향시키는 문제 확인.  긴 쌍 사용 시 30°에서 lag ≥ 1.2 sample 확보.
+#   앨리어싱 상한은 각 쌍별로 자동 계산(아래 _SRP_F_HI_LIST).
+SRP_PAIRS = [
+    (0, 2),  # Mic1-Mic3  dx= 35.56 mm  lag@30°= 0.83 samp  f_alias= 4824 Hz
+    (1, 3),  # Mic2-Mic4  dx= 35.56 mm  lag@30°= 0.83 samp  f_alias= 4824 Hz
+    (2, 4),  # Mic3-Mic5  dx= 33.02 mm  lag@30°= 0.77 samp  f_alias= 5193 Hz
+    (0, 3),  # Mic1-Mic4  dx= 53.34 mm  lag@30°= 1.25 samp  f_alias= 3214 Hz
+    (1, 4),  # Mic2-Mic5  dx= 50.80 mm  lag@30°= 1.19 samp  f_alias= 3376 Hz
+    (0, 4),  # Mic1-Mic5  dx= 68.58 mm  lag@30°= 1.61 samp  f_alias= 2499 Hz
+]
 
 SOUND_SPEED = 343.0
 
@@ -37,8 +47,8 @@ SOUND_SPEED = 343.0
 _SRP_MAX_DX = max(
     abs(float(MIC_POSITIONS[j, 0] - MIC_POSITIONS[i, 0]))
     for i, j in SRP_PAIRS
-)   # Mic1–Mic3 / Mic2-Mic4 = 35.56 mm
-MAX_LAG     = int(math.ceil(_SRP_MAX_DX / SOUND_SPEED * SAMPLE_RATE))  # ≈ 2
+)   # Mic1–Mic5 = 68.58 mm
+MAX_LAG     = int(math.ceil(_SRP_MAX_DX / SOUND_SPEED * SAMPLE_RATE))  # ≈ 4
 
 # 물리적 탐지각 한계 (선형 배열 지향 특성 및 빵판 실측 감도 기반 80도 제한)
 ANGLE_LIMIT = 80.0
@@ -59,9 +69,12 @@ MUSIC_MICS      = [0, 1, 2, 3, 4]     # Mic1, Mic2, Mic3, Mic4, Mic5
 MUSIC_N_SRC     = 1             # 동시 음원 수 K (잡음 부공간 = M-K)
 MUSIC_F_LO      = 300.0         # Hz — 하한
 MUSIC_F_HI      = 4000.0        # Hz — 인접 마이크 앨리어싱 한계(9.6kHz)보다 훨씬 낮아 안전함
-MUSIC_COV_ALPHA = 0.85          # EMA 감쇠 (τ ≈ 13ms @ 500Hz 업데이트)
+MUSIC_COV_ALPHA = 0.98          # EMA 감쇠 (τ = -1/ln(α)/update_rate ≈ 100ms @ 500Hz → ~50 유효 스냅샷)
+                                # 0.85이면 τ≈13ms → 스냅샷≈6개 (M=5 대비 부족). 0.98 권장 (Schmidt 1986 기준 N>10M).
 MUSIC_NORM      = True          # True: NormMUSIC (주파수별 정규화 후 합산, 톤 잡음에 강건)
                                 # False: 일반 MUSIC (단순 합산)
+MUSIC_DIAG_LOAD = 0.01          # 대각 로딩 비율: δ = MUSIC_DIAG_LOAD × tr(R)/M 를 대각에 추가
+                                # 신호/잡음 고유값 분리가 불명확할 때 수치 안정성 향상 (Li & Stoica 2004)
 
 HIST_BINS        = 181    # SRP 히스토그램: 1° 빈, -90°~+90°
 HIST_DECAY       = 0.997  # 느린 감쇠 (~333ms) — 파란 히트맵 표시용
@@ -83,6 +96,9 @@ NEEDLE_COLOR = QColor(0, 229, 255)   # 시안 — plasma 팔레트에 없는 색
 #   - 기존 B=1600Hz → Δτ≈10samp(너무 넓음). 개선 후 B≈3900Hz → Δτ≈4samp
 _SRP_N_FFT  = 1 << int(math.ceil(math.log2(2 * GCC_WIN - 1)))   # 1024 @ GCC_WIN=512
 _SRP_FREQS  = np.fft.rfftfreq(_SRP_N_FFT, d=1.0 / SAMPLE_RATE)
+# Hann 윈도우: 직사각형(-13dB 사이드로브) → Hann(-31dB) 으로 스펙트럼 누설 감소
+# GCC 피크가 더 날카로워지고 목소리처럼 TDOA가 작은 경우 편향(bias) 감소
+_SRP_WIN    = np.hanning(GCC_WIN).astype(np.float32)
 _SRP_ANGLES = np.arange(-90, 91, 1.0)                            # (181,) −90°…+90°
 
 _SRP_PHASES_LIST:      list = []
@@ -198,7 +214,7 @@ def _bin_to_angle(bin_frac: float) -> float:
 
 
 def music_broadband(R: np.ndarray) -> np.ndarray:
-    """광대역 비간섭 MUSIC 의사스펙트럼.
+    """광대역 비간섭 MUSIC 의사스펙트럼 (고유값비 가중 버전).
 
     Parameters
     ----------
@@ -216,17 +232,38 @@ def music_broadband(R: np.ndarray) -> np.ndarray:
     신호 부공간 동등 변환:
         a^H E_N E_N^H a  =  ||a||^2 - ||E_S^H a||^2  =  M - ||E_S^H a||^2
     조향벡터 원소 크기가 1이므로 ||a||^2 = M (항등식).
-    노이즈 벡터 M-K=3개 대신 신호 벡터 K=1개만 계산하므로
-    핵심 matmul 연산량이 (M-K)/K = 3× 감소.
+    노이즈 벡터 M-K=4개 대신 신호 벡터 K=1개만 계산하므로
+    핵심 matmul 연산량이 (M-K)/K = 4× 감소.
 
-    NormMUSIC (MUSIC_NORM=True):
-        각 주파수의 의사스펙트럼을 max로 정규화 후 합산.
-        강한 톤 잡음이 한 주파수 빈에서 합계를 지배하는 문제 완화.
-        Ref: LCAV pyroomacoustics NormMUSIC (Sarradj et al.)
+    고유값비 가중 (Eigenvalue-ratio weighting):
+        목소리(조화파)처럼 전체 주파수의 일부 빈에만 신호가 존재하는 경우,
+        NormMUSIC만 사용 시 신호 없는 빈(잡음 지배)이 정규화 후 모든 각도에 1.0씩
+        기여하여 노이즈 플로어를 올리고 SNR을 NEEDLE_SNR 임계값 이하로 낮춘다.
+        해결책: 각 주파수 빈의 기여를 고유값비 w = 1 - λ_noise/λ_signal 로 가중.
+        - 잡음 지배 빈: λ_signal ≈ λ_noise → w ≈ 0 (기여 없음)
+        - 신호 지배 빈: λ_signal >> λ_noise → w → 1 (정상 기여)
+        키보드 클릭(광대역): 거의 모든 빈이 신호 지배 → 종래와 동일
+        목소리(조화파): 조화파 빈만 높은 가중치 → 노이즈 플로어 대폭 감소
     """
     K = MUSIC_N_SRC
+
+    # 대각 로딩: δ = MUSIC_DIAG_LOAD × tr(R)/M  를 대각에 추가
+    # tr(R)/M = 전체 마이크 평균 파워 ≈ 잡음 분산 추정값.
+    # 신호/잡음 고유값 분리가 모호할 때(스냅샷 부족, 저SNR) 고유값 분해를 안정화.
+    trace = np.real(R).trace(axis1=-2, axis2=-1)         # (N_F,)
+    delta = (MUSIC_DIAG_LOAD * trace / _MU_M)            # (N_F,)
+    R_loaded = R + (delta[:, np.newaxis, np.newaxis]
+                    * np.eye(_MU_M, dtype=R.dtype))
     # 배치 고유값 분해: eigh는 Hermitian 전용, 열이 오름차순 고유값에 대응
-    _, V = np.linalg.eigh(R)                             # V: (N_F, M, M)
+    ev, V = np.linalg.eigh(R_loaded)                     # ev: (N_F, M)  V: (N_F, M, M)
+
+    # ── 고유값비 가중치 계산 ──
+    # λ_signal: 최대 K개 고유값의 평균, λ_noise: 나머지 M-K개 고유값의 평균
+    ev_signal = ev[:, -K:].mean(axis=-1)                 # (N_F,)
+    ev_noise  = ev[:, :-K].mean(axis=-1)                 # (N_F,)
+    # w = 1 - λ_noise / λ_signal  (잡음 지배 → 0, 신호 지배 → 1)
+    # np.maximum(0, ...) 로 음수 방지 (초기화 시 수치 오차 대응)
+    ev_weight = np.maximum(0.0, 1.0 - ev_noise / (ev_signal + 1e-10))  # (N_F,)
 
     # 신호 부공간: 마지막 K열 (최대 고유값)
     E_S  = V[:, :, _MU_M - K:].astype(np.complex64)     # (N_F, M, K)  complex64
@@ -243,6 +280,10 @@ def music_broadband(R: np.ndarray) -> np.ndarray:
     if MUSIC_NORM:
         # 주파수별 max 정규화 후 합산 — NormMUSIC
         spec /= spec.max(axis=1, keepdims=True) + 1e-10
+
+    # 고유값비 가중치 적용: 신호 없는 빈의 노이즈 플로어 기여 억제
+    spec *= ev_weight[:, np.newaxis]
+
     return spec.sum(axis=0)                              # (181,)
 
 
@@ -262,8 +303,8 @@ def _srp_joint_scan_multi(mics: list):
     n_freq = len(_SRP_F_M)
     joint  = np.zeros((n_freq, HIST_BINS), dtype=np.float32)
     for k, (i, j) in enumerate(SRP_PAIRS):
-        x1 = mics[i] - float(np.mean(mics[i]))
-        x2 = mics[j] - float(np.mean(mics[j]))
+        x1 = (mics[i] - float(np.mean(mics[i]))) * _SRP_WIN
+        x2 = (mics[j] - float(np.mean(mics[j]))) * _SRP_WIN
         X1 = np.fft.rfft(x1, n=_SRP_N_FFT)
         X2 = np.fft.rfft(x2, n=_SRP_N_FFT)
         G  = X1 * np.conj(X2)
@@ -448,13 +489,16 @@ class JointMapWidget(QWidget):
 
         if rms >= ENERGY_GATE:
             joint, srp = _srp_joint_scan_multi(self._rings)
-            self._joint_acc += np.maximum(0.0, joint)
-            self._srp_acc   += np.maximum(0.0, srp)
+            # 음수 SRP는 "이 방향이 아니다"는 정보 — 클리핑하지 않고 합산
+            self._joint_acc += joint
+            self._srp_acc   += srp
 
-            # MUSIC 공분산 EMA 갱신
+            # MUSIC 공분산 EMA 갱신 (Hann 윈도우 적용으로 스펙트럼 누설 감소)
             X_all = np.array([
-                np.fft.rfft(self._rings[i] - float(np.mean(self._rings[i])),
-                            n=_SRP_N_FFT)
+                np.fft.rfft(
+                    (self._rings[i] - float(np.mean(self._rings[i]))) * _SRP_WIN,
+                    n=_SRP_N_FFT,
+                )
                 for i in MUSIC_MICS
             ])                                               # (M, N_FFT//2+1)
             Xf = X_all[:, _MU_FMASK].T                      # (N_F, M)
