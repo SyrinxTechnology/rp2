@@ -295,15 +295,24 @@ class SpectrumWidget(QWidget):
             p.setPen(QPen(QColor(130, 130, 150), 1))
             p.drawText(2, y + 4, f"{db:3d}")
 
+        p.setFont(QFont("Monospace", 7))
+        fm = p.fontMetrics()
         for freq in (500, 1000, 2000, 4000, 8000, 16000):
             if freq >= SAMPLE_RATE // 2:
                 break
-            x = mx + int(freq / (SAMPLE_RATE / 2) * pw)
+            x   = mx + int(freq / (SAMPLE_RATE / 2) * pw)
+            lbl = f"{freq//1000}k" if freq >= 1000 else str(freq)
+            lw  = fm.horizontalAdvance(lbl)
+            # 격자선
             p.setPen(QPen(QColor(50, 50, 70), 1))
             p.drawLine(x, my, x, my + ph)
-            lbl = f"{freq//1000}k" if freq >= 1000 else str(freq)
+            # 상단 눈금 + 라벨 (차트 안쪽 상단)
             p.setPen(QPen(QColor(130, 130, 150), 1))
-            p.drawText(x - 10, h - 5, lbl)
+            p.drawLine(x, my, x, my + 4)
+            p.drawText(x - lw // 2, my + 13, lbl)
+            # 하단 눈금 + 라벨
+            p.drawLine(x, my + ph, x, my + ph + 4)
+            p.drawText(x - lw // 2, h - 4, lbl)
 
         grad = QLinearGradient(0, my, 0, my + ph)
         grad.setColorAt(0.0, QColor(0, 220, 180))
