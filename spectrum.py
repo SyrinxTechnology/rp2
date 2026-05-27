@@ -486,17 +486,24 @@ class JointMapWidget(QWidget):
 
         # ── 격자 & 각도 축 ──
         p.setFont(QFont("Monospace", 8))
+        fm = p.fontMetrics()
         for deg in (-60, -45, -30, 0, 30, 45, 60):
-            fx  = (deg + 90) / 180.0
-            x   = int(ML + fx * mw)
+            fx    = (deg + 90) / 180.0
+            x     = int(ML + fx * mw)
             alpha = 180 if deg == 0 else 80
+            # 수직 격자선
             p.setPen(QPen(QColor(120, 120, 160, alpha), 1,
                           Qt.SolidLine if deg == 0 else Qt.DashLine))
             p.drawLine(x, MT, x, MT + mh)
+            # 하단 눈금 tick
             p.setPen(QPen(QColor(160, 160, 190), 1))
+            p.drawLine(x, MT + mh, x, MT + mh + 4)
+            # 각도 레이블 (눈금 아래)
             lbl = f"{deg:+d}°" if deg != 0 else "0°"
-            fm = p.fontMetrics()
             p.drawText(x - fm.horizontalAdvance(lbl) // 2, MT + mh + 14, lbl)
+            # 히트맵 위쪽에도 각도 레이블 표시 (상단 눈금)
+            p.drawLine(x, MT, x, MT - 4)
+            p.drawText(x - fm.horizontalAdvance(lbl) // 2, MT - 5, lbl)
 
         # ── 주파수 축 ──
         for freq in (2000, 2500, 3000, 3500, 4000):
