@@ -1,0 +1,3 @@
+[submodule "picotool"]
+	path = picotool
+	url = git@github.com:SyrinxTechnology/picotool.git

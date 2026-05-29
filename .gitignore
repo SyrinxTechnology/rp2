@@ -1,7 +1,9 @@
 # Build outputs
 mic_usb/build/
 blink/build/
-picotool/
+picotool/picotool-build/
+picotool/picotool-subbuild/
+picotool/install/
 
 # Python cache
 __pycache__/
